@@ -15,7 +15,8 @@
  * Member 3 can mount the same logic inside server.ts with handleSolve().
  *
  * Env (.env in the PaperPilot3 folder): GEMINI_API_KEY (required), GEMINI_MODEL,
- * MAX_TOOL_CALLS (default 15; "none" for no limit), MEMBER2_PORT (default 8001).
+ * MAX_TOOL_CALLS (default 15; "none" for no limit), MEMBER2_PORT (default 8001),
+ * GEMINI_MIN_INTERVAL_MS (gap between Gemini requests, for free-tier rate limits).
  */
 
 import 'dotenv/config';
@@ -62,7 +63,11 @@ function main(): void {
     console.error('GEMINI_API_KEY is not set. Copy .env.example to .env and add your key.');
     process.exit(1);
   }
-  const model = createGeminiModel({ apiKey, model: process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL });
+  const model = createGeminiModel({
+    apiKey,
+    model: process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL,
+    minIntervalMs: Number(process.env.GEMINI_MIN_INTERVAL_MS) || 0,
+  });
   const maxToolCalls = parseMaxToolCalls(process.env.MAX_TOOL_CALLS);
   const port = Number(process.env.MEMBER2_PORT) || 8001;
 

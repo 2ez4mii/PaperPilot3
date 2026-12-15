@@ -257,3 +257,11 @@ test('parseJsonObject tolerates fences and trailing text', () => {
   assert.deepEqual(parseJsonObject('```json\n{"abstain": false, "questions": ["a?"]}\n```\nthanks'), { abstain: false, questions: ['a?'] });
   assert.equal(parseJsonObject('no json here'), null);
 });
+
+test('rate-limit helpers read retryDelay and spot daily quotas', async () => {
+  const { retryDelayMs, isDailyQuota } = await import('./model');
+  assert.equal(retryDelayMs(new Error('{"error":{"code":429,"details":[{"retryDelay":"37s"}]}}')), 37000);
+  assert.equal(retryDelayMs(new Error('503 UNAVAILABLE')), null);
+  assert.equal(isDailyQuota(new Error('Quota exceeded for metric: GenerateRequestsPerDayPerProjectPerModel-FreeTier')), true);
+  assert.equal(isDailyQuota(new Error('Quota exceeded: GenerateRequestsPerMinutePerProjectPerModel-FreeTier')), false);
+});

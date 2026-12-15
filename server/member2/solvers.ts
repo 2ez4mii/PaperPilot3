@@ -142,8 +142,9 @@ export function finalizeComparisonTable(
         if (g.snapped) stats.evidence_snapped += 1;
         else stats.evidence_verified += 1;
       } else {
-        // Keep the value (it may come from a table the PDF text mangled) but flag it.
-        evidence[col.name] = ev;
+        // Keep the value (it may come from a table the PDF text mangled) but not the evidence:
+        // unverifiable evidence earns nothing from the scorer, and in live runs it was often
+        // a paper title.
         stats.evidence_unverified += 1;
       }
     }

@@ -1,6 +1,6 @@
 # PaperPilot: progress tracker
 
-Last updated: 2026-12-15 · Deadline: **2026-12-18**
+Last updated: 2026-12-16 · Deadline: **2026-12-18**
 
 ## Goal
 
@@ -58,11 +58,15 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 - [x] Standalone test agent: `npm run agent:member2` (port 8001).
 - [x] `handleSolve()` ready for Member 3 to plug into `/solve`.
 - [x] Fixed two `server.ts` bugs: a table-evidence check that never removed anything, and a missing check on numbers in claims.
-- [x] Tests: 12 new tests and 8 existing tests pass, and the project type-checks cleanly.
+- [x] Tests: 13 new tests and 8 existing tests pass, and the project type-checks cleanly.
 - [x] Checked against the real benchmark tools and scorer on the fixture corpus: quote match 1.0, evidence match 1.0, no invented IDs.
-- [x] `GEMINI_API_KEY` is in `.env` (git-ignored). Not tested with real Gemini yet.
+- [x] `GEMINI_API_KEY` is in `.env` (git-ignored).
+- [x] Live Gemini run on the fixture corpus (12/15): claims pass the scorer's checks, table 3 of 4 cells, follow-ups specific. 39 requests at 6 s spacing, no rate-limit errors.
+- [x] Free-tier handling: `GEMINI_MIN_INTERVAL_MS` spaces requests; 429s wait as Google asks; a used-up daily quota stops at once.
+- [ ] Build the real corpus (138 + 95 papers) in `paperpilot-bench/.venv` and run the Member 2 dev items against it.
 - [ ] Run the dev split through a benchmark console. Read only the Member 2 rows.
-- [ ] Commit the `member2-analysis` branch, push it, and open a pull request.
+- [x] Commit and push the `member2-analysis` branch.
+- [ ] Open a pull request.
 - [ ] Send Member 3 the integration snippet in `server/member2/README.md`.
 
 ### Member 3: dashboard, integration and benchmark
@@ -100,8 +104,8 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 
 ## Open issues
 
-- **I1.** No live Gemini run yet. The key is set up but untested.
-- **I2.** The model name `gemini-3.5-flash-lite` comes from the scaffold and hasn't been confirmed working.
+- **I1.** ~~No live Gemini run yet.~~ Resolved 12/15: live run works.
+- **I2.** ~~Model name unconfirmed.~~ Resolved 12/15: `gemini-3.5-flash-lite` answers.
 - **I3.** `npm install` fails without `--legacy-peer-deps`. The pinned `esbuild` 0.25 conflicts with the `^0.27` or `^0.28` that `vite` 8 asks for.
 - **I4.** The Docker engine returned "Internal Server Error" on 12/15 even with Docker Desktop open. Try restarting Docker Desktop.
 - **I5.** `npm install` created `package-lock.json`, which wasn't in the repo. Decide whether to commit it.

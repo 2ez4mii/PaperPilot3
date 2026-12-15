@@ -97,7 +97,13 @@ Propose 3 to 5 research questions a researcher should look at next. Each questio
 - ask exactly ONE thing (one question mark, no "and how/why/what" second part);
 - be specific: name the method, setting, dataset or measurement;
 - come from a gap these papers state or clearly imply;
-- not already be answered by a paper in the library.`;
+- not already be answered by a paper in the library.
+
+A follow-up question asks about something the papers did NOT test or explain. Never ask for a
+value or finding the papers already report (bad: "What is the attack success rate of 88.0% on
+X?"). Instead ask what happens outside what they measured: other models, datasets or settings,
+failure cases, cost, robustness to a defense, or a cause the paper leaves open
+(good: "Does the 88.0% attack success rate hold against models fine-tuned with adversarial training?").`;
 }
 
 export const FINAL_INSTRUCTION =
