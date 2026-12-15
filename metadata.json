@@ -1,0 +1,6 @@
+{
+  "name": "PaperPilot",
+  "description": "Living academic research survey workspace that gathers papers, compares methodologies and findings, visualizes citation networks, and answers grounded follow-up questions.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
