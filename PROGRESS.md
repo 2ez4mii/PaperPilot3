@@ -1,6 +1,6 @@
 # PaperPilot: progress tracker
 
-Last updated: 2026-12-16 (dev results added) · Deadline: **2026-12-18**
+Last updated: 2026-12-16 · Deadline: **2026-12-18**
 
 ## Goal
 
@@ -45,8 +45,8 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 **Goal:** solve `find_papers` and `citation_links` using only the corpus tools, and feed paper data to the dashboard.
 
 - [x] Starter code exists: `src/services/corpusService.ts` (call budget, citation-edge helper).
-- [ ] The four tool functions are still empty placeholders (`TODO (Member 1)`).
-- [x] Pushed 12/15 (PR #1): OpenAlex adapter, deduplication, relevance filter.
+- [x] Pushed 12/15, merged 12/16 (PR #1): OpenAlex adapter, deduplication, relevance filter.
+- [ ] The default closed-corpus backend is still empty placeholders (`TODO (Member 1)`).
 - [ ] **Keep OpenAlex out of the benchmark path** (D2): `retrieveCorpusForTopic` now defaults to OpenAlex, whose `W...` IDs the scorer counts as hallucinated. `server/member2/benchToolsBackend.ts` is a ready closed-corpus backend for `corpusService` (optional).
 - [ ] Fix the team test broken by PR #1 (I8).
 - [ ] Solver for `find_papers`: search with several phrasings, check abstracts, return `ranked_ids` (at most 10). Return an empty list or abstain on trap topics.
@@ -60,18 +60,20 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 - [x] Standalone test agent: `npm run agent:member2` (port 8001).
 - [x] `handleSolve()` ready for Member 3 to plug into `/solve`.
 - [x] Fixed two `server.ts` bugs: a table-evidence check that never removed anything, and a missing check on numbers in claims.
-- [x] Tests: 13 new tests and 8 existing tests pass, and the project type-checks cleanly.
+- [x] Tests: all 17 Member 2 tests pass and the project type-checks cleanly. (The team test file fails 1 of 8 since PR #1; see I8.)
 - [x] Checked against the real benchmark tools and scorer on the fixture corpus: quote match 1.0, evidence match 1.0, no invented IDs.
 - [x] `GEMINI_API_KEY` is in `.env` (git-ignored).
 - [x] Live Gemini run on the fixture corpus (12/15): claims pass the scorer's checks, table 3 of 4 cells, follow-ups specific. 39 requests at 6 s spacing, no rate-limit errors.
 - [x] Free-tier handling: `GEMINI_MIN_INTERVAL_MS` spaces requests; 429s wait as Google asks; a used-up daily quota stops at once.
 - [x] Built the real corpus in `paperpilot-bench/.venv` (138 + 95 papers, both match the published checksums) and ran all 7 Member 2 dev items (12/16). Results below.
 - [x] Fixes from the first real run: the tool client strips arguments the tools don't accept and answers repeated calls from cache; tables and follow-ups get each paper's section list up front; claims read the section a search hit names; the trace lists why each claim was dropped.
-- [ ] Run the dev split through a benchmark console. Read only the Member 2 rows.
-- [x] Commit and push the `member2-analysis` branch.
-- [ ] Open a pull request.
 - [x] `mountBenchRoutes(app)` in `server/member2/benchRoutes.ts`: two lines in `server.ts` add `/health` and `/solve`, with a slot for Member 1's solver.
+- [x] `benchToolsBackend.ts`: a closed-corpus backend for Member 1's `corpusService` (optional for them).
+- [x] Branch `member2-analysis` rebased onto the latest main (PR #1) with no conflicts; 4 commits, ready to push.
+- [ ] Push the branch: blocked until the repo owner gives `leyla14-sha` write access (I9).
+- [ ] Open a pull request into main.
 - [ ] Tell Members 1 and 3 about `benchRoutes.ts` and `benchToolsBackend.ts` (see the Member 2 README).
+- [ ] Once the judge runs somewhere: score claim support, follow-ups and text table cells.
 
 #### Member 2 dev results (12/16, judge off)
 
@@ -104,9 +106,9 @@ No invented paper IDs (hallucination rate 0). Known weak spots: one table number
 | Date | Plan | Status |
 |---|---|---|
 | 12/12 | Set up AI Studio and GitHub; start individual work | Done (repo and scaffold) |
-| 13–14/12 | Build and connect modules | Member 2 done; Members 1 and 3 unknown |
-| 15/12 | Main features done; internal testing | **Behind:** `/solve` and Member 1 solvers are missing |
-| 16/12 | Run the benchmark | Needs `/solve`, a Gemini key and a judge |
+| 13–14/12 | Build and connect modules | Member 2 done; Member 1 merged retrieval (PR #1) |
+| 15/12 | Main features done; internal testing | Member 2 tested on the real dev items. **Behind:** Member 1 solvers and `/solve` in `server.ts` |
+| 16/12 | Run the benchmark | Member 2 dev items run on both tracks. Full run needs Member 1 solvers, `mountBenchRoutes` in `server.ts`, and a judge |
 | 17/12 | Review results with the benchmark team; fix and rerun | |
 | 18/12 | Finalise and submit | |
 
@@ -132,3 +134,4 @@ No invented paper IDs (hallucination rate 0). Known weak spots: one table number
 - **I6.** The benchmark's channel for submitting test predictions is unconfirmed.
 - **I7.** Rule: tune on dev only. Do not open `gold/test_gold.jsonl`.
 - **I8.** Since PR #1, `src/utils/paperpilotUtils.test.ts` fails 1 of 8: "returns empty bundle by default" now calls OpenAlex over the network. Member 1's file; left for them.
+- **I9.** No write access to `2ez4mii/PaperPilot3` yet. Waiting for the owner to add `leyla14-sha` as a collaborator.
