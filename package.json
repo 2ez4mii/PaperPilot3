@@ -9,7 +9,9 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "agent:member2": "tsx server/member2/devAgentServer.ts",
+    "test:member2": "tsx --test server/member2/member2.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

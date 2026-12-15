@@ -1,0 +1,109 @@
+# PaperPilot: progress tracker
+
+Last updated: 2026-12-15 · Deadline: **2026-12-18**
+
+## Goal
+
+Build PaperPilot, a research-paper agent, and score it with the other team's benchmark, PaperPilot-Bench.
+
+The benchmark sends the agent one task at a time over HTTP. The agent may learn about papers only through the benchmark's four corpus tools: `search`, `read`, `list_sections` and `get_metadata`. It must answer in the benchmark's format, cite papers by arXiv ID, quote word for word, and abstain when the papers don't hold the answer.
+
+The website (dashboard, table, citation graph, chat) is what people see. The benchmark score is what proves the agent works. Both should run on the same code.
+
+**Links**
+- Team repo: https://github.com/2ez4mii/PaperPilot3 (this repo)
+- Benchmark repo: https://github.com/hi-im-pod/paperpilot-bench (clone it next to this repo)
+- Leaderboard: https://claude.ai/artifact/WDm8vrjf8kRVfsn4QVM8q8
+- Quick guide: the "PaperPilot-Bench Phase 3 Quick Guide" PDF from the benchmark team (not in this repo)
+
+**Benchmark at a glance**
+
+| | Main track | Hard track |
+|---|---|---|
+| Papers | 138 (2017–2023) | 95 (Jul–Oct 2026) |
+| Dev / test items | 10 / 30 | 5 / 15 |
+
+- Console: http://127.0.0.1:8765.
+- The agent must expose `GET /health` and `POST /solve`.
+- The quick guide uses a budget of 15 tool calls per item.
+- The judge is `qwen3.5:9b` in Ollama. It scores claim support, follow-up questions and text table cells. Without it, those metrics show n/a.
+
+## Who owns what
+
+| Task type | Owner | Main-track dev items | Hard-track dev items |
+|---|---|---|---|
+| find_papers | Member 1 | 4 | 3 |
+| citation_links | Member 1 | 1 | 0 |
+| comparison_table | Member 2 | 1 | 1 |
+| grounded_claims | Member 2 | 3 | 1 |
+| followup_questions | Member 2 | 1 | 0 |
+| `/health`, `/solve`, dashboard, running the benchmark | Member 3 | n/a | n/a |
+
+## Status by member
+
+### Member 1: paper retrieval and citation graph
+**Goal:** solve `find_papers` and `citation_links` using only the corpus tools, and feed paper data to the dashboard.
+
+- [x] Starter code exists: `src/services/corpusService.ts` (call budget, citation-edge helper).
+- [ ] The four tool functions are still empty placeholders (`TODO (Member 1)`).
+- [ ] Remove the "OpenAlex fallback" TODOs (see decision D2).
+- [ ] Solver for `find_papers`: search with several phrasings, check abstracts, return `ranked_ids` (at most 10). Return an empty list or abstain on trap topics.
+- [ ] Solver for `citation_links`: for each paper, read its References and match them against the other papers' titles. Return `edges`.
+- [ ] Optional: reuse `server/member2/toolsClient.ts`, which already talks to the benchmark tools.
+
+### Member 2: paper analysis and AI Q&A (this machine)
+**Goal:** solve `comparison_table`, `grounded_claims` and `followup_questions` with Gemini, and verify every claim before it leaves the agent.
+
+- [x] `server/member2/`: Gemini tool loop, prompts, the three solvers, quote and number checks that mirror the scorer, and a tool client that counts calls against the budget.
+- [x] Standalone test agent: `npm run agent:member2` (port 8001).
+- [x] `handleSolve()` ready for Member 3 to plug into `/solve`.
+- [x] Fixed two `server.ts` bugs: a table-evidence check that never removed anything, and a missing check on numbers in claims.
+- [x] Tests: 12 new tests and 8 existing tests pass, and the project type-checks cleanly.
+- [x] Checked against the real benchmark tools and scorer on the fixture corpus: quote match 1.0, evidence match 1.0, no invented IDs.
+- [x] `GEMINI_API_KEY` is in `.env` (git-ignored). Not tested with real Gemini yet.
+- [ ] Run the dev split through a benchmark console. Read only the Member 2 rows.
+- [ ] Commit the `member2-analysis` branch, push it, and open a pull request.
+- [ ] Send Member 3 the integration snippet in `server/member2/README.md`.
+
+### Member 3: dashboard, integration and benchmark
+**Goal:** run one app that serves the website and the benchmark's `/health` and `/solve`, then run the benchmark and collect the results.
+
+- [x] Repo and scaffold created in AI Studio (React, Express, Gemini).
+- [x] Benchmark downloaded on their machine.
+- [ ] Add `GET /health` and `POST /solve` that route each task by type: Member 1 types to Member 1, Member 2 types to `handleSolve`.
+- [ ] Fix the `esbuild` version conflict in `package.json` (see I3).
+- [ ] Run the benchmark (dev, then test) and keep the `preds_*.jsonl` files.
+- [ ] Ask the benchmark team where to submit test predictions. The guide says "awaiting confirmation".
+
+## Timeline
+
+| Date | Plan | Status |
+|---|---|---|
+| 12/12 | Set up AI Studio and GitHub; start individual work | Done (repo and scaffold) |
+| 13–14/12 | Build and connect modules | Member 2 done; Members 1 and 3 unknown |
+| 15/12 | Main features done; internal testing | **Behind:** `/solve` and Member 1 solvers are missing |
+| 16/12 | Run the benchmark | Needs `/solve`, a Gemini key and a judge |
+| 17/12 | Review results with the benchmark team; fix and rerun | |
+| 18/12 | Finalise and submit | |
+
+## Decisions
+
+| # | Date | Decision | Why | Status |
+|---|---|---|---|---|
+| D1 | 12/12 | Use Gemini through Google AI Studio as the agent model | Team plan | Agreed |
+| D2 | 12/15 | No OpenAlex or other outside APIs in anything the benchmark runs | Benchmark rule 1: "closed corpus … no outside APIs" | **Needs team confirmation** |
+| D3 | 12/15 | Member 2 tests with its own `/solve` server until Member 3's is ready | So Member 2 isn't blocked | Done |
+| D4 | 12/15 | Member 2 parts are checked in code, not only in the prompt (IDs, quotes, numbers) | The scorer zeroes unverifiable claims | Done |
+| D5 | 12/15 | No global installs on the Member 2 machine; packages go only in project folders or venvs | Member 2's preference | In effect |
+| D6 | 12/15 | No local Ollama on the Member 2 machine; run the judge in Docker or on a teammate's machine | Member 2's preference; the RTX 2060 (6 GB) is smaller than the 6.6 GB judge model | Open: who runs the judge? |
+| D7 | 12/15 | API keys go only in `.env`, never in `.env.example` or any committed file | `.env.example` is tracked by git; `.env` is ignored | In effect |
+
+## Open issues
+
+- **I1.** No live Gemini run yet. The key is set up but untested.
+- **I2.** The model name `gemini-3.5-flash-lite` comes from the scaffold and hasn't been confirmed working.
+- **I3.** `npm install` fails without `--legacy-peer-deps`. The pinned `esbuild` 0.25 conflicts with the `^0.27` or `^0.28` that `vite` 8 asks for.
+- **I4.** The Docker engine returned "Internal Server Error" on 12/15 even with Docker Desktop open. Try restarting Docker Desktop.
+- **I5.** `npm install` created `package-lock.json`, which wasn't in the repo. Decide whether to commit it.
+- **I6.** The benchmark's channel for submitting test predictions is unconfirmed.
+- **I7.** Rule: tune on dev only. Do not open `gold/test_gold.jsonl`.
