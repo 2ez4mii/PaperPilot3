@@ -46,7 +46,9 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 
 - [x] Starter code exists: `src/services/corpusService.ts` (call budget, citation-edge helper).
 - [ ] The four tool functions are still empty placeholders (`TODO (Member 1)`).
-- [ ] Remove the "OpenAlex fallback" TODOs (see decision D2).
+- [x] Pushed 12/15 (PR #1): OpenAlex adapter, deduplication, relevance filter.
+- [ ] **Keep OpenAlex out of the benchmark path** (D2): `retrieveCorpusForTopic` now defaults to OpenAlex, whose `W...` IDs the scorer counts as hallucinated. `server/member2/benchToolsBackend.ts` is a ready closed-corpus backend for `corpusService` (optional).
+- [ ] Fix the team test broken by PR #1 (I8).
 - [ ] Solver for `find_papers`: search with several phrasings, check abstracts, return `ranked_ids` (at most 10). Return an empty list or abstain on trap topics.
 - [ ] Solver for `citation_links`: for each paper, read its References and match them against the other papers' titles. Return `edges`.
 - [ ] Optional: reuse `server/member2/toolsClient.ts`, which already talks to the benchmark tools.
@@ -68,7 +70,8 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 - [ ] Run the dev split through a benchmark console. Read only the Member 2 rows.
 - [x] Commit and push the `member2-analysis` branch.
 - [ ] Open a pull request.
-- [ ] Send Member 3 the integration snippet in `server/member2/README.md`.
+- [x] `mountBenchRoutes(app)` in `server/member2/benchRoutes.ts`: two lines in `server.ts` add `/health` and `/solve`, with a slot for Member 1's solver.
+- [ ] Tell Members 1 and 3 about `benchRoutes.ts` and `benchToolsBackend.ts` (see the Member 2 README).
 
 #### Member 2 dev results (12/16, judge off)
 
@@ -91,7 +94,7 @@ No invented paper IDs (hallucination rate 0). Known weak spots: one table number
 
 - [x] Repo and scaffold created in AI Studio (React, Express, Gemini).
 - [x] Benchmark downloaded on their machine.
-- [ ] Add `GET /health` and `POST /solve` that route each task by type: Member 1 types to Member 1, Member 2 types to `handleSolve`.
+- [ ] Add `GET /health` and `POST /solve`: call `mountBenchRoutes(app)` from `server/member2/benchRoutes.ts`, and pass `{ member1 }` once Member 1's solver exists.
 - [ ] Fix the `esbuild` version conflict in `package.json` (see I3).
 - [ ] Run the benchmark (dev, then test) and keep the `preds_*.jsonl` files.
 - [ ] Ask the benchmark team where to submit test predictions. The guide says "awaiting confirmation".
@@ -128,3 +131,4 @@ No invented paper IDs (hallucination rate 0). Known weak spots: one table number
 - **I5.** `npm install` created `package-lock.json`, which wasn't in the repo. Decide whether to commit it.
 - **I6.** The benchmark's channel for submitting test predictions is unconfirmed.
 - **I7.** Rule: tune on dev only. Do not open `gold/test_gold.jsonl`.
+- **I8.** Since PR #1, `src/utils/paperpilotUtils.test.ts` fails 1 of 8: "returns empty bundle by default" now calls OpenAlex over the network. Member 1's file; left for them.

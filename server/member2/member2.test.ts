@@ -14,7 +14,12 @@ import { parseJsonObject } from './agentLoop';
 import type { AgentModel, GenerateArgs, ModelTurn } from './model';
 import { coerceCell, finalizeFollowupQuestions, solveMember2Task } from './solvers';
 import { BenchToolsClient } from './toolsClient';
-import { handleSolve } from './devAgentServer';
+import { handleSolve, type Member1Solver } from './devAgentServer';
+import express from 'express';
+import type { AddressInfo } from 'node:net';
+import { mountBenchRoutes } from './benchRoutes';
+import { createBenchToolsBackend } from './benchToolsBackend';
+import { retrieveCorpusForTopic } from '../../src/services/corpusService';
 
 // ------------------------------------------------------------------ fake corpus
 
@@ -279,4 +284,54 @@ test('rate-limit helpers read retryDelay and spot daily quotas', async () => {
   assert.equal(retryDelayMs(new Error('503 UNAVAILABLE')), null);
   assert.equal(isDailyQuota(new Error('Quota exceeded for metric: GenerateRequestsPerDayPerProjectPerModel-FreeTier')), true);
   assert.equal(isDailyQuota(new Error('Quota exceeded: GenerateRequestsPerMinutePerProjectPerModel-FreeTier')), false);
+});
+
+// ------------------------------------------------------------------ integration helpers for Members 1 and 3
+
+test('handleSolve hands Member 1 task types to a connected Member 1 solver', async () => {
+  const seen: string[] = [];
+  const member1: Member1Solver = async (task, toolsUrl, opts) => {
+    seen.push(`${task.type}@${toolsUrl}/${opts.maxToolCalls}`);
+    return { abstain: false, output: { ranked_ids: ['2005.11401'] }, trace: { steps: 1 } };
+  };
+  const res = await handleSolve(
+    { task: { id: 'fp-1', type: 'find_papers', input: { topic: 'x' } }, tools_url: 'http://bench/tools' },
+    { model: scriptedModel([], {}), maxToolCalls: 15, member1 },
+  );
+  assert.deepEqual(res.output, { ranked_ids: ['2005.11401'] });
+  assert.deepEqual(seen, ['find_papers@http://bench/tools/15']);
+});
+
+test('mountBenchRoutes serves /health and /solve on an express app', async () => {
+  const app = express();
+  app.use(express.json());
+  mountBenchRoutes(app, { model: scriptedModel([], {}), maxToolCalls: 15 });
+  const server = app.listen(0);
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    const health = (await (await fetch(`${base}/health`)).json()) as { name: string };
+    assert.match(health.name, /fake:scripted/);
+    const solve = await fetch(`${base}/solve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ task: { id: 'cl-1', type: 'citation_links', input: {} }, tools_url: 'http://bench/tools' }),
+    });
+    const body = (await solve.json()) as { abstain: boolean; trace: { unsupported?: boolean } };
+    assert.equal(body.abstain, true);
+    assert.equal(body.trace.unsupported, true);
+    const bad = await fetch(`${base}/solve`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(bad.status, 400);
+  } finally {
+    server.close();
+  }
+});
+
+test('benchToolsBackend plugs into Member 1 retrieveCorpusForTopic and returns corpus arXiv IDs', async () => {
+  const backend = createBenchToolsBackend('http://bench/tools', fakeTools());
+  const bundle = await retrieveCorpusForTopic('attack', 6, backend);
+  assert.ok(bundle.ranked_ids.length > 0);
+  assert.ok(bundle.ranked_ids.every((id) => /^\d{4}\.\d{4,5}$/.test(id)));
+  assert.deepEqual(await backend.list_sections('9999.99999'), []); // tool error -> empty, not a throw
+  assert.equal(await backend.get_metadata('9999.99999'), null);
 });

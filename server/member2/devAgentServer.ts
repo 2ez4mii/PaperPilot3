@@ -31,26 +31,39 @@ export interface SolveRequestBody {
   item_id?: string;
 }
 
+/**
+ * A solver for the Member 1 task types (find_papers, citation_links). Member 1 writes it;
+ * it gets the same arguments as the Member 2 solvers and returns the same shape.
+ */
+export type Member1Solver = (
+  task: BenchTask,
+  toolsUrl: string,
+  opts: { maxToolCalls: number | null },
+) => Promise<SolveResult>;
+
+export const MEMBER1_TASK_TYPES = ['find_papers', 'citation_links'] as const;
+
 /** Handles one bench /solve request body. Framework-free so express or node:http can call it. */
 export async function handleSolve(
   body: SolveRequestBody,
-  deps: { model: AgentModel; maxToolCalls: number | null },
+  deps: { model: AgentModel; maxToolCalls: number | null; member1?: Member1Solver },
 ): Promise<SolveResult> {
   const task = body.task;
   if (!task || typeof task.type !== 'string' || typeof body.tools_url !== 'string') {
     throw new Error('request needs task and tools_url');
   }
-  if (!isMember2Task(task)) {
-    return {
-      abstain: true,
-      output: { reason: `task type ${task.type} is not handled by the Member 2 agent` },
-      trace: { unsupported: true },
-    };
+  if (isMember2Task(task)) return solveMember2Task(task, body.tools_url, deps);
+  if (deps.member1 && (MEMBER1_TASK_TYPES as readonly string[]).includes(task.type)) {
+    return deps.member1(task, body.tools_url, { maxToolCalls: deps.maxToolCalls });
   }
-  return solveMember2Task(task, body.tools_url, deps);
+  return {
+    abstain: true,
+    output: { reason: `no solver is connected yet for task type ${task.type}` },
+    trace: { unsupported: true },
+  };
 }
 
-function parseMaxToolCalls(raw: string | undefined): number | null {
+export function parseMaxToolCalls(raw: string | undefined): number | null {
   if (!raw) return 15;
   if (raw.toLowerCase() === 'none') return null;
   const n = Number(raw);

@@ -20,20 +20,33 @@ This folder answers three of the five PaperPilot-Bench task types: `comparison_t
 
 `find_papers` and `citation_links` belong to Member 1, and this dev server answers them with an "unsupported" abstain. Read only the Member 2 rows of its scores.
 
-## For Member 3: mounting it in server.ts
+## For Member 3: adding the bench routes to server.ts
+
+Two lines in `server.ts` add the benchmark's `GET /health` and `POST /solve` to the app:
 
 ```ts
-import { handleSolve } from './server/member2/devAgentServer';
-import { createGeminiModel } from './server/member2/model';
-
-const model = createGeminiModel({ apiKey: process.env.GEMINI_API_KEY!, model: process.env.GEMINI_MODEL });
-app.get('/health', (_req, res) => res.json({ name: 'paperpilot' }));
-app.post('/solve', async (req, res) => {
-  // Route find_papers and citation_links to Member 1's solvers first.
-  try { res.json(await handleSolve(req.body, { model, maxToolCalls: 15 })); }
-  catch (e) { res.status(500).json({ error: String(e) }); }
-});
+import { mountBenchRoutes } from './server/member2/benchRoutes';
+// inside startServer(), after app.use(express.json(...)) and before the vite / static catch-all:
+mountBenchRoutes(app);
 ```
+
+The console's Agent URL is then the app's own address, for example `http://127.0.0.1:3000`. It reads the same `.env` settings as `npm run agent:member2`. Member 2 task types go to the Member 2 solvers. `find_papers` and `citation_links` abstain (marked `unsupported` in the trace) until Member 1's solver is connected:
+
+```ts
+mountBenchRoutes(app, { member1: solveMember1Task });
+// solveMember1Task(task, toolsUrl, { maxToolCalls }) returns { abstain, output, trace }
+```
+
+## For Member 1: a closed-corpus backend (optional)
+
+`retrieveCorpusForTopic` now defaults to OpenAlex. The benchmark forbids outside APIs, and OpenAlex IDs (`W...`) aren't corpus IDs, so the scorer would count every one as a hallucinated citation. `benchToolsBackend.ts` implements your `CorpusToolBackend` against the bench tools, so you get corpus arXiv IDs without changing your code:
+
+```ts
+import { createBenchToolsBackend } from '../../server/member2/benchToolsBackend';
+const bundle = await retrieveCorpusForTopic(topic, 6, createBenchToolsBackend(toolsUrl));
+```
+
+`toolsUrl` is the `tools_url` from the `/solve` request. It runs on the server only, since the bench tools aren't reachable from the browser. `server/member2/toolsClient.ts` is also free to reuse; it records everything the tools return, which helps when checking quotes or reference lists.
 
 ## Tests
 
@@ -50,3 +63,5 @@ Run `npm run test:member2`. The tests use a fake model and a fake corpus, so the
 | `prompts.ts` | Prompts and final-answer schemas, adapted from `paperpilot-bench/prompts/agent.md` |
 | `solvers.ts` | One solver per task type, plus post-processing |
 | `devAgentServer.ts` | Standalone `/health` and `/solve` server, and `handleSolve()` for reuse |
+| `benchRoutes.ts` | `mountBenchRoutes(app)`: the bench routes for the main express app (Member 3) |
+| `benchToolsBackend.ts` | Closed-corpus `CorpusToolBackend` for `corpusService.ts` (Member 1, optional) |
