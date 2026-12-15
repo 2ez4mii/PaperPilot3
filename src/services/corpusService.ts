@@ -154,6 +154,7 @@ export function extractCitationLinks(
   return extractInCorpusCitationEdges(rawEdges, validIds);
 }
 
+// Edited by Uzma on 2026-12-15
 /**
  * Runs closed-corpus retrieval for a research topic within the strict 15-call budget.
  * Allocates budget across search -> metadata -> section reads, returning ranked paper IDs,
@@ -164,7 +165,10 @@ export async function retrieveCorpusForTopic(
   k = 6,
   backendOverrides?: Partial<CorpusToolBackend>
 ): Promise<CorpusRetrievalBundle> {
-  const session = createCorpusSession(backendOverrides, MAX_TOOL_CALLS_PER_QUERY);
+  const session = createCorpusSession(
+    backendOverrides ?? createOpenAlexBackend(),
+    MAX_TOOL_CALLS_PER_QUERY
+  );
   const hits = await session.search(query, k);
 
   if (hits.length === 0) {
@@ -178,7 +182,9 @@ export async function retrieveCorpusForTopic(
 
   const rankedHits = [...hits].sort((a, b) => b.score - a.score);
   const ranked_ids = rankedHits.map((h) => h.paper_id);
-  const papers: PaperMetadata[] = [];
+
+  // Edited by Uzma on 2026-12-15
+  const rawPapers: PaperMetadata[] = [];
   const section_texts: Record<string, Record<string, string>> = {};
 
   // Reserve budget to fetch metadata first, then read highest-signal sections
@@ -193,15 +199,19 @@ export async function retrieveCorpusForTopic(
       sections = await session.list_sections(paperId);
     }
 
-    papers.push({
+    rawPapers.push({
       ...meta,
       sections: sections ?? [],
     });
-    section_texts[paperId] = {};
   }
 
-  // Read priority body sections (Results / Experiments / Methodology / References) with remaining budget
-  const priorityPattern = /result|experiment|eval|method|limit|discuss|referen/i;
+  const papers = deduplicatePapers(rawPapers);
+  for (const paper of papers) {
+    section_texts[paper.paper_id] = {};
+  }
+
+  // Read priority body/abstract sections with remaining budget
+  const priorityPattern = /result|experiment|eval|method|limit|discuss|abstract|referen/i;
   for (const paper of papers) {
     if (session.getRemainingBudget() <= 0) break;
     const prioritized = [...paper.sections].sort((a, b) => {
@@ -241,4 +251,179 @@ export async function readPaperSection(
   // TODO (Member 1): Connect to backend /tools proxy or OpenAlex fallback
   const session = createCorpusSession(backendOverrides, 1);
   return session.read(paper_id, section);
+}
+
+
+// Added by Uzma on 2026-12-15
+/**
+ * Deduplication & Relevance Helpers
+*/
+function normalizeTitle(title: string): string {
+  return title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function deduplicateHits(hits: CorpusSearchHit[]): CorpusSearchHit[] {
+  const seenIds = new Set<string>();
+  const unique: CorpusSearchHit[] = [];
+
+  for (const hit of hits) {
+    if (!hit.paper_id || seenIds.has(hit.paper_id)) continue;
+    seenIds.add(hit.paper_id);
+    unique.push(hit);
+  }
+
+  return unique;
+}
+
+function deduplicatePapers(papers: PaperMetadata[]): PaperMetadata[] {
+  const seenIds = new Set<string>();
+  const seenTitles = new Set<string>();
+  const unique: PaperMetadata[] = [];
+
+  for (const paper of papers) {
+    const normTitle = normalizeTitle(paper.title || '');
+    if (seenIds.has(paper.paper_id)) continue;
+    if (normTitle && seenTitles.has(normTitle)) continue;
+
+    seenIds.add(paper.paper_id);
+    if (normTitle) seenTitles.add(normTitle);
+    unique.push(paper);
+  }
+
+  return unique;
+}
+
+function scoreAndFilterRelevance(
+  query: string,
+  hits: CorpusSearchHit[],
+  minScore = 0
+): CorpusSearchHit[] {
+  const keywords = query
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 2);
+
+  return hits
+    .map((hit) => {
+      const snippet = (hit.snippet ?? '').toLowerCase();
+      const matched = keywords.filter((kw) => snippet.includes(kw)).length;
+      const keywordBoost = keywords.length > 0 ? matched / keywords.length : 0;
+      const baseScore = typeof hit.score === 'number' ? hit.score : 0;
+      return {
+        ...hit,
+        score: baseScore + keywordBoost * 0.25,
+        _matched: matched,
+      };
+    })
+    .filter(
+      (item) =>
+        keywords.length === 0 ||
+        !item.snippet ||
+        item._matched > 0 ||
+        item.score >= minScore
+    )
+    .sort((a, b) => b.score - a.score)
+    .map(({ _matched, ...rest }) => rest);
+}
+
+
+// Added by Uzma on 2026-12-15
+/**
+ * OpenAlex Backend Adapter
+ */
+function reconstructAbstract(invertedIndex?: Record<string, number[]> | null): string {
+  if (!invertedIndex) return '';
+  const words: Array<[number, string]> = [];
+  for (const [word, positions] of Object.entries(invertedIndex)) {
+    for (const pos of positions) {
+      words.push([pos, word]);
+    }
+  }
+  words.sort((a, b) => a[0] - b[0]);
+  return words.map(([, w]) => w).join(' ');
+}
+
+function normalizeOpenAlexId(rawId: string): string {
+  return rawId.replace(/^https?:\/\/openalex\.org\//i, '').trim();
+}
+
+export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): CorpusToolBackend {
+  const workCache = new Map<string, any>();
+
+  async function fetchWork(paperId: string): Promise<any | null> {
+    const cleanId = normalizeOpenAlexId(paperId);
+    if (workCache.has(cleanId)) return workCache.get(cleanId);
+
+    const url = `https://api.openalex.org/works/${encodeURIComponent(cleanId)}?mailto=${encodeURIComponent(mailto)}`;
+    const res = await fetch(url);
+    if (!res.ok) return null;
+
+    const data = await res.json();
+    workCache.set(cleanId, data);
+    return data;
+  }
+
+  return {
+    async search(query: string, k = 8): Promise<CorpusSearchHit[]> {
+      const url =
+        `https://api.openalex.org/works?search=${encodeURIComponent(query)}` +
+        `&per-page=${Math.min(Math.max(k * 2, 5), 25)}&mailto=${encodeURIComponent(mailto)}`;
+      const res = await fetch(url);
+      if (!res.ok) return [];
+
+      const data = await res.json();
+      const results: any[] = Array.isArray(data.results) ? data.results : [];
+
+      const mapped: CorpusSearchHit[] = results.map((work, idx) => {
+        const abstractText = reconstructAbstract(work.abstract_inverted_index);
+        return {
+          paper_id: normalizeOpenAlexId(work.id || `unknown_${idx}`),
+          score: typeof work.relevance_score === 'number' ? work.relevance_score : 1 / (idx + 1),
+          snippet: work.title
+            ? `${work.title}${abstractText ? ` — ${abstractText.slice(0, 220)}` : ''}`
+            : abstractText.slice(0, 220) || undefined,
+        };
+      });
+
+      const deduped = deduplicateHits(mapped);
+      return scoreAndFilterRelevance(query, deduped).slice(0, k);
+    },
+
+    async get_metadata(paper_id: string): Promise<PaperMetadata | null> {
+      const work = await fetchWork(paper_id);
+      if (!work) return null;
+
+      const abstractText = reconstructAbstract(work.abstract_inverted_index);
+
+      return {
+        paper_id: normalizeOpenAlexId(work.id || paper_id),
+        title: work.title || 'Untitled Paper',
+        authors: Array.isArray(work.authorships)
+          ? work.authorships.map((a: any) => a?.author?.display_name).filter(Boolean)
+          : [],
+        year: typeof work.publication_year === 'number' ? work.publication_year : 0,
+        abstract: abstractText,
+        sections: abstractText ? ['abstract'] : [],
+      };
+    },
+
+    async list_sections(paper_id: string): Promise<string[]> {
+      const work = await fetchWork(paper_id);
+      if (!work) return [];
+      return work.abstract_inverted_index ? ['abstract'] : [];
+    },
+
+    async read(paper_id: string, section: string): Promise<string> {
+      const work = await fetchWork(paper_id);
+      if (!work) return '';
+      if (section.toLowerCase() === 'abstract') {
+        return reconstructAbstract(work.abstract_inverted_index);
+      }
+      return '';
+    },
+  };
 }
