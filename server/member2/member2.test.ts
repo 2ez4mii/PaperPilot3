@@ -140,6 +140,21 @@ test('tools client records text, skips front matter and enforces the budget', as
   assert.ok(store.ground('2307.15043', 'which is still far above prior adversarial methods').ok);
 });
 
+test('tools client strips invented arguments and answers repeats from cache', async () => {
+  const store = new EvidenceStore();
+  const calls: string[] = [];
+  const tools = new BenchToolsClient('http://bench/tools', store, 15, fakeTools(calls));
+  // Gemini invented a paper_id filter for search in the first real-corpus run; that used to cost a call and error.
+  const filtered = await tools.call('search', { query: 'attack', paper_id: '2307.15043' });
+  assert.equal(filtered.ok, true);
+  assert.match(filtered.text, /does not accept paper_id/);
+  const again = await tools.call('search', { query: 'attack' });
+  assert.match(again.text, /not counted/);
+  assert.equal(calls.length, 1);
+  assert.equal(tools.calls, 1);
+  assert.deepEqual(tools.log.map((c) => c.cached ?? false), [false, true]);
+});
+
 // ------------------------------------------------------------------ solvers end to end (fake model)
 
 test('grounded_claims keeps only verifiable claims', async () => {

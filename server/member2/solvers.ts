@@ -76,7 +76,9 @@ function baseTrace(model: AgentModel, tools: BenchToolsClient, loop: LoopResult)
     input_tokens: loop.inputTokens,
     output_tokens: loop.outputTokens,
     parse_error: loop.parseError,
-    tool_log: tools.log.map((c) => `${c.name}(${JSON.stringify(c.args)})${c.ok ? '' : ' -> error'}`),
+    tool_log: tools.log.map(
+      (c) => `${c.name}(${JSON.stringify(c.args)})${c.ok ? '' : ' -> error'}${c.cached ? ' (cached)' : ''}`,
+    ),
   };
 }
 
@@ -158,13 +160,22 @@ export function finalizeComparisonTable(
 export function finalizeGroundedClaims(
   final: Record<string, unknown> | null,
   store: EvidenceStore,
-): { claims: Array<{ text: string; paper_id: string; quote: string }>; answer: string; stats: Record<string, number> } {
+): {
+  claims: Array<{ text: string; paper_id: string; quote: string }>;
+  answer: string;
+  stats: Record<string, number>;
+  /** Why each dropped claim was dropped, for reading the trace (quote shortened). */
+  rejected: Array<{ paper_id: string; reason: string; quote: string }>;
+} {
   const stats: Record<string, number> = {
     claims_in: 0, kept: 0, snapped: 0, unknown_id: 0, quote_not_found: 0, unbacked_number: 0, duplicate: 0,
   };
   const rawClaims = Array.isArray(final?.claims) ? (final!.claims as Array<Record<string, unknown>>) : [];
   const seen = new Set<string>();
   const claims: Array<{ text: string; paper_id: string; quote: string }> = [];
+  const rejected: Array<{ paper_id: string; reason: string; quote: string }> = [];
+  const reject = (paperId: string, reason: string, quote: string) =>
+    rejected.push({ paper_id: paperId, reason, quote: quote.slice(0, 200) });
 
   for (const c of rawClaims) {
     stats.claims_in += 1;
@@ -173,19 +184,23 @@ export function finalizeGroundedClaims(
     const quote = str(c?.quote);
     if (!text || !paperId || !quote) {
       stats.quote_not_found += 1;
+      reject(paperId, 'missing text, paper_id or quote', quote);
       continue;
     }
     if (!store.knownIds.has(paperId)) {
       stats.unknown_id += 1;
+      reject(paperId, 'paper ID never returned by a tool', quote);
       continue;
     }
     const g = store.ground(paperId, quote);
     if (!g.ok || countWords(g.quote) < MIN_QUOTE_WORDS) {
       stats.quote_not_found += 1;
+      reject(paperId, g.ok ? 'quote under 6 words' : `quote ${g.reason}`, quote);
       continue;
     }
     if (!numbersBacked(text, g.quote)) {
       stats.unbacked_number += 1;
+      reject(paperId, 'claim has a number the quote lacks', quote);
       continue;
     }
     const key = `${paperId}|${normalizeForMatch(g.quote)}`;
@@ -199,7 +214,7 @@ export function finalizeGroundedClaims(
     if (claims.length >= MAX_CLAIMS) break;
   }
   stats.kept = claims.length;
-  return { claims, answer: str(final?.answer), stats };
+  return { claims, answer: str(final?.answer), stats, rejected };
 }
 
 // ---------------------------------------------------------------- followup_questions
@@ -245,19 +260,42 @@ export async function solveMember2Task(task: BenchTask, toolsUrl: string, deps: 
   const givenIds = Array.isArray(input.paper_ids) ? (input.paper_ids as unknown[]).map(str).filter(Boolean) : [];
   for (const id of givenIds) store.addKnownId(id);
 
+  // When the task names its papers, list their sections up front (in code, not by the model).
+  // In the first real-corpus run the model spent the whole budget on metadata and searches
+  // and never reached read(); with the section names in the prompt it can read at once.
+  const sections: Record<string, string[]> = {};
+  if (task.type !== 'grounded_claims') {
+    for (const id of givenIds) {
+      const r = await tools.call('list_sections', { paper_id: id });
+      if (!r.ok) continue;
+      try {
+        const parsed = JSON.parse(r.text);
+        if (Array.isArray(parsed)) sections[id] = parsed.map(String);
+      } catch {
+        /* leave this paper out; the model can still call list_sections */
+      }
+    }
+  }
+  const budgetLeft = tools.budgetLeft;
+
   let userPrompt: string;
   let schema: unknown;
   if (task.type === 'comparison_table') {
     userPrompt = comparisonTablePrompt(
-      { topic: str(input.topic), paper_ids: givenIds.length ? givenIds : null, columns: (input.columns ?? []) as ComparisonColumn[] },
-      deps.maxToolCalls,
+      {
+        topic: str(input.topic),
+        paper_ids: givenIds.length ? givenIds : null,
+        columns: (input.columns ?? []) as ComparisonColumn[],
+        sections,
+      },
+      budgetLeft,
     );
     schema = COMPARISON_TABLE_SCHEMA;
   } else if (task.type === 'grounded_claims') {
-    userPrompt = groundedClaimsPrompt({ question: str(input.question) }, deps.maxToolCalls);
+    userPrompt = groundedClaimsPrompt({ question: str(input.question) }, budgetLeft);
     schema = GROUNDED_CLAIMS_SCHEMA;
   } else {
-    userPrompt = followupQuestionsPrompt({ topic: str(input.topic), paper_ids: givenIds }, deps.maxToolCalls);
+    userPrompt = followupQuestionsPrompt({ topic: str(input.topic), paper_ids: givenIds, sections }, budgetLeft);
     schema = FOLLOWUP_QUESTIONS_SCHEMA;
   }
 
@@ -287,11 +325,12 @@ export async function solveMember2Task(task: BenchTask, toolsUrl: string, deps: 
 
   if (task.type === 'grounded_claims') {
     if (final.abstain === true) return abstain(modelReason, trace);
-    const { claims, answer, stats } = finalizeGroundedClaims(final, store);
+    const { claims, answer, stats, rejected } = finalizeGroundedClaims(final, store);
+    const claimTrace = { ...trace, checks: stats, rejected_claims: rejected };
     if (claims.length === 0) {
-      return abstain('No claim could be tied to a verbatim quote from the library.', { ...trace, checks: stats });
+      return abstain('No claim could be tied to a verbatim quote from the library.', claimTrace);
     }
-    return { abstain: false, output: { answer, claims }, trace: { ...trace, checks: stats } };
+    return { abstain: false, output: { answer, claims }, trace: claimTrace };
   }
 
   const { questions, stats } = finalizeFollowupQuestions(final);

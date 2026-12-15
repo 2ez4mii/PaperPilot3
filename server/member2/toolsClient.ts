@@ -20,10 +20,20 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 /** Longest tool text handed back to the model; the full text still goes to the store. */
 export const MAX_TEXT_TO_MODEL = 30_000;
 
+/** Arguments each tool accepts. Anything else the model invents is stripped before the call. */
+const ALLOWED_ARGS: Record<ToolName, readonly string[]> = {
+  search: ['query', 'k'],
+  read: ['paper_id', 'section'],
+  list_sections: ['paper_id'],
+  get_metadata: ['paper_id'],
+};
+
 export interface ToolCallRecord {
   name: string;
   args: Record<string, unknown>;
   ok: boolean;
+  /** true when an identical earlier call answered it, so no budget was spent. */
+  cached?: boolean;
 }
 
 export interface ToolOutcome {
@@ -61,17 +71,41 @@ export class BenchToolsClient {
     return this.maxCalls !== null && this.calls >= this.maxCalls;
   }
 
+  private readonly cache = new Map<string, ToolOutcome>();
+
   async call(name: string, rawArgs: Record<string, unknown> | undefined): Promise<ToolOutcome> {
-    const args = rawArgs ?? {};
     if (!(TOOL_NAMES as readonly string[]).includes(name)) {
       return { ok: false, text: `error: no tool named ${name}; the tools are ${TOOL_NAMES.join(', ')}` };
     }
+    // Models invent filters (e.g. search with paper_id). Stripping them keeps the call useful
+    // instead of wasting a budgeted call on an error; the note tells the model what happened.
+    const allowed = ALLOWED_ARGS[name as ToolName];
+    const args: Record<string, unknown> = {};
+    const dropped: string[] = [];
+    for (const [k, v] of Object.entries(rawArgs ?? {})) {
+      if (allowed.includes(k)) args[k] = v;
+      else dropped.push(k);
+    }
+    const note = dropped.length
+      ? `[note: ${name} does not accept ${dropped.join(', ')}; ignored. ${
+          name === 'search' ? 'search always covers the whole library; use read(paper_id, section) to look inside one paper. ' : ''
+        }]\n`
+      : '';
+
+    const key = `${name}:${JSON.stringify(Object.keys(args).sort().map((k) => [k, args[k]]))}`;
+    const cached = this.cache.get(key);
+    if (cached) {
+      this.log.push({ name, args, ok: cached.ok, cached: true });
+      return { ok: cached.ok, text: `[same call as before; not counted against the budget]\n${cached.text}` };
+    }
+
     if (this.budgetExhausted) {
       return { ok: false, text: 'error: tool budget used up; give your final answer now' };
     }
     this.calls += 1;
 
     let payload: { result?: unknown; error?: string };
+    let reached = true;
     try {
       const resp = await this.fetchImpl(`${this.toolsUrl.replace(/\/+$/, '')}/${name}`, {
         method: 'POST',
@@ -82,24 +116,30 @@ export class BenchToolsClient {
       payload = ((await resp.json()) ?? {}) as typeof payload;
       if (!resp.ok && !payload.error) payload.error = `HTTP ${resp.status} from ${name}`;
     } catch (err) {
+      reached = false;
       payload = { error: `could not reach the corpus tools: ${err instanceof Error ? err.message : String(err)}` };
     }
 
     if (payload.error !== undefined || !('result' in payload)) {
       this.log.push({ name, args, ok: false });
-      return { ok: false, text: `error: ${payload.error ?? 'empty response'}` };
+      const failed = { ok: false, text: `${note}error: ${payload.error ?? 'empty response'}` };
+      if (reached) this.cache.set(key, failed); // a network failure may succeed on retry
+      return failed;
     }
 
     this.log.push({ name, args, ok: true });
     this.record(name as ToolName, args, payload.result);
     const text = typeof payload.result === 'string' ? payload.result : JSON.stringify(payload.result);
-    return {
+    const outcome = {
       ok: true,
       text:
-        text.length > MAX_TEXT_TO_MODEL
+        note +
+        (text.length > MAX_TEXT_TO_MODEL
           ? `${text.slice(0, MAX_TEXT_TO_MODEL)}\n[truncated ${text.length - MAX_TEXT_TO_MODEL} characters; read one section at a time]`
-          : text,
+          : text),
     };
+    this.cache.set(key, outcome);
+    return outcome;
   }
 
   private record(name: ToolName, args: Record<string, unknown>, result: unknown): void {

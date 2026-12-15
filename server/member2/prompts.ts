@@ -25,12 +25,30 @@ Rules:
 4. Every number you state must appear in the quote you give for it.
 5. If the library does not contain what the task asks for, abstain. Abstaining is a
    correct answer when nothing relevant exists. Guessing is not.
-6. Stay within the tool budget. Read specific sections rather than whole papers.`;
+6. Stay within the tool budget. Read specific sections rather than whole papers.
+7. search is plain keyword search over the whole library. Use a few plain words, such as a
+   method, dataset or metric name. Quotes, OR, and paper IDs in the query don't help, and it
+   has no paper filter. To look inside one paper, use read(paper_id, section).
+8. You can make several tool calls in one turn. Do that when the calls don't depend on each other.`;
 
 function budgetLine(budget: number | null): string {
   return budget === null
     ? 'You have no fixed tool-call limit, but be efficient.'
     : `You have ${budget} tool calls for this task. Plan them.`;
+}
+
+/** Section names the code already fetched, so the model can call read() straight away. */
+function sectionsBlock(sections: Record<string, string[]> | undefined): string {
+  const ids = Object.keys(sections ?? {});
+  if (!ids.length) return '';
+  const lines = ids.map(
+    (id) => `- ${id}: ${sections![id].filter((n) => n.toLowerCase() !== 'front matter').join(' | ')}`,
+  );
+  return `
+Sections of each paper (already listed for you, so don't call list_sections or get_metadata
+for these papers; pass a name exactly as written to read):
+${lines.join('\n')}
+`;
 }
 
 function columnLine(c: ComparisonColumn): string {
@@ -39,7 +57,12 @@ function columnLine(c: ComparisonColumn): string {
 }
 
 export function comparisonTablePrompt(
-  input: { topic: string; paper_ids: string[] | null; columns: ComparisonColumn[] },
+  input: {
+    topic: string;
+    paper_ids: string[] | null;
+    columns: ComparisonColumn[];
+    sections?: Record<string, string[]>;
+  },
   budget: number | null,
 ): string {
   const papers = input.paper_ids?.length
@@ -50,12 +73,13 @@ Topic: ${input.topic}
 Papers: ${papers}
 Columns (name | type | unit or allowed values | setting):
 ${input.columns.map(columnLine).join('\n')}
-
+${sectionsBlock(input.sections)}
 ${budgetLine(budget)}
-Suggested plan: for each paper, call list_sections, then read the section most likely to hold
-the numbers (results, experiments, evaluation, or a table). Read the method section for
-enum or text columns about how the method works. Use search with the dataset or metric name
-to jump to the right passage.
+Plan: in your first turn, read the section most likely to hold the main results (results,
+experiments, evaluation; tables often sit there) for every paper at once. Then read a method
+or approach section where you still need enum or text columns. A main results table is
+sometimes in an appendix section; read that if the results section lacks the number. Give
+your answer before the budget runs out.
 
 Fill one row per paper. Use the exact setting given for each column: the same dataset,
 model, split and metric. If a paper reports several numbers, pick the one that matches the
@@ -70,8 +94,12 @@ export function groundedClaimsPrompt(input: { question: string }, budget: number
 Question: ${input.question}
 
 ${budgetLine(budget)}
-Suggested plan: search with two or three different phrasings, then read the most relevant
-sections of the strongest papers. Quote only from text you received.
+Suggested plan: search with two or three different phrasings (no more than 3 searches before
+you read). Each search hit names its paper and section, so you don't need list_sections: call
+read(paper_id, section) with the section from the hit. Read the best sections of the 2-4
+strongest papers, several at once. Snippets are cut mid-sentence; quote from what you read.
+Quote only from text you received, never from memory: a quote the tools didn't return is
+thrown away.
 
 Answer using only the library. Write a short answer (2-5 sentences), then list the claims it
 rests on, most important first, at most 10. Each claim needs the ID of the paper it comes from
@@ -81,16 +109,15 @@ this question, abstain.`;
 }
 
 export function followupQuestionsPrompt(
-  input: { topic: string; paper_ids: string[] },
+  input: { topic: string; paper_ids: string[]; sections?: Record<string, string[]> },
   budget: number | null,
 ): string {
   return `Task: follow-up research questions.
 Topic: ${input.topic}
 Papers: ${input.paper_ids.join(', ')}
-
+${sectionsBlock(input.sections)}
 ${budgetLine(budget)}
-Suggested plan: list_sections for each paper, then read its limitations, discussion,
-conclusion or future-work section. Use search to check that a question is not already
+Suggested plan: read each paper's limitations, discussion, conclusion or future-work section. Use search to check that a question is not already
 answered by another paper in the library.
 
 Propose 3 to 5 research questions a researcher should look at next. Each question must:

@@ -1,6 +1,6 @@
 # PaperPilot: progress tracker
 
-Last updated: 2026-12-16 · Deadline: **2026-12-18**
+Last updated: 2026-12-16 (dev results added) · Deadline: **2026-12-18**
 
 ## Goal
 
@@ -63,11 +63,28 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 - [x] `GEMINI_API_KEY` is in `.env` (git-ignored).
 - [x] Live Gemini run on the fixture corpus (12/15): claims pass the scorer's checks, table 3 of 4 cells, follow-ups specific. 39 requests at 6 s spacing, no rate-limit errors.
 - [x] Free-tier handling: `GEMINI_MIN_INTERVAL_MS` spaces requests; 429s wait as Google asks; a used-up daily quota stops at once.
-- [ ] Build the real corpus (138 + 95 papers) in `paperpilot-bench/.venv` and run the Member 2 dev items against it.
+- [x] Built the real corpus in `paperpilot-bench/.venv` (138 + 95 papers, both match the published checksums) and ran all 7 Member 2 dev items (12/16). Results below.
+- [x] Fixes from the first real run: the tool client strips arguments the tools don't accept and answers repeated calls from cache; tables and follow-ups get each paper's section list up front; claims read the section a search hit names; the trace lists why each claim was dropped.
 - [ ] Run the dev split through a benchmark console. Read only the Member 2 rows.
 - [x] Commit and push the `member2-analysis` branch.
 - [ ] Open a pull request.
 - [ ] Send Member 3 the integration snippet in `server/member2/README.md`.
+
+#### Member 2 dev results (12/16, judge off)
+
+Without the judge, claim support, follow-up quality and text table cells are not scored.
+
+| Item | Track | Result |
+|---|---|---|
+| ct-01 table | main | 7 of 8 number and enum cells right (0.875), evidence match 0.75 |
+| hct-04 table | hard | 6 of 6 right (1.0), evidence match 1.0 |
+| gc-01 claims | main | 2 of 2 papers in the answer key found; quotes all match |
+| gc-04 claims | main | 2 of 2 found; quotes all match |
+| hgc-06 claims | hard | 2 of 3 found; quotes all match |
+| gc-05 claims (trap) | main | abstained correctly (1.0) |
+| fu-03 follow-ups | main | 4 single-part questions on the gaps in the answer key; needs the judge |
+
+No invented paper IDs (hallucination rate 0). Known weak spots: one table number taken from the wrong row (REALM, 39.2 vs 40.4), clumsy text cells, long follow-up questions.
 
 ### Member 3: dashboard, integration and benchmark
 **Goal:** run one app that serves the website and the benchmark's `/health` and `/solve`, then run the benchmark and collect the results.
