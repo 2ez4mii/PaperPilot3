@@ -17,6 +17,10 @@ import {
 } from './src/utils/paperpilotUtils';
 import { numbersBacked } from './server/member2/grounding';
 
+// Edited here to import the solveMember1Task function from the member1 solver module
+import { mountBenchRoutes } from './server/member2/benchRoutes';
+import { solveMember1Task } from './server/member1/solver';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
@@ -174,6 +178,9 @@ function sanitizeComparisonRows(
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
+
+  // Edited here to mount the bench routes with the solveMember1Task function passed in as the member1 solver
+  mountBenchRoutes(app, { member1: solveMember1Task });
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, model: MODEL_NAME });
