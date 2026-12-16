@@ -40,6 +40,7 @@ export interface CorpusToolBackend {
   read(paper_id: string, section: string): Promise<string>;
   list_sections(paper_id: string): Promise<string[]>;
   get_metadata(paper_id: string): Promise<PaperMetadata | null>;
+  get_references?(paper_id: string): Promise<string[]>;
 }
 
 export interface CorpusToolClient extends CorpusToolBackend {
@@ -132,12 +133,13 @@ export function createCorpusSession(
  */
 export function extractCitationLinks(
   sectionTexts: Record<string, Record<string, string>>,
-  validIds: Set<string>
+  validIds: Set<string>,
+  structuredRefs?: Record<string, string[]>
 ): CitationEdge[] {
-  // TODO (Member 1): Supplement text-based extraction with structured reference IDs from backend /tools proxy or OpenAlex fallback
   const rawEdges: CitationEdge[] = [];
   const candidateIds = Array.from(validIds);
 
+  // 1. Text-based ID matching across retrieved sections
   for (const [citingId, sections] of Object.entries(sectionTexts)) {
     if (!validIds.has(citingId)) continue;
     const combinedText = Object.values(sections).join('\n');
@@ -147,6 +149,18 @@ export function extractCitationLinks(
       if (citedId === citingId) continue;
       if (combinedText.includes(citedId)) {
         rawEdges.push([citingId, citedId]);
+      }
+    }
+  }
+
+  // 2. Structured reference IDs (e.g., OpenAlex referenced_works)
+  if (structuredRefs) {
+    for (const [citingId, refIds] of Object.entries(structuredRefs)) {
+      if (!validIds.has(citingId)) continue;
+      for (const citedId of refIds) {
+        if (citedId !== citingId && validIds.has(citedId)) {
+          rawEdges.push([citingId, citedId]);
+        }
       }
     }
   }
@@ -165,10 +179,7 @@ export async function retrieveCorpusForTopic(
   k = 6,
   backendOverrides?: Partial<CorpusToolBackend>
 ): Promise<CorpusRetrievalBundle> {
-  const session = createCorpusSession(
-    backendOverrides ?? createOpenAlexBackend(),
-    MAX_TOOL_CALLS_PER_QUERY
-  );
+  const session = createCorpusSession(backendOverrides, MAX_TOOL_CALLS_PER_QUERY);
   const hits = await session.search(query, k);
 
   if (hits.length === 0) {
@@ -183,7 +194,7 @@ export async function retrieveCorpusForTopic(
   const rankedHits = [...hits].sort((a, b) => b.score - a.score);
   const ranked_ids = rankedHits.map((h) => h.paper_id);
 
-  // Edited by Uzma on 2026-12-15
+  // Edited by Uzma on 2026-12-16
   const rawPapers: PaperMetadata[] = [];
   const section_texts: Record<string, Record<string, string>> = {};
 
@@ -230,7 +241,16 @@ export async function retrieveCorpusForTopic(
   }
 
   const validIds = new Set(papers.map((p) => p.paper_id));
-  const citation_edges = extractCitationLinks(section_texts, validIds);
+
+  // Collect structured in-corpus references if the supplied backend provides get_references
+  const structuredRefs: Record<string, string[]> = {};
+  if (backendOverrides?.get_references) {
+    for (const paper of papers) {
+      structuredRefs[paper.paper_id] = await backendOverrides.get_references(paper.paper_id);
+    }
+  }
+
+  const citation_edges = extractCitationLinks(section_texts, validIds, structuredRefs);
 
   return {
     ranked_ids: papers.map((p) => p.paper_id),
@@ -243,6 +263,7 @@ export async function retrieveCorpusForTopic(
 /**
  * Fetches an individual section's text on demand for the Literature & Sections Explorer.
  */
+// Edited by Uzma on 2026-12-16
 export async function readPaperSection(
   paper_id: string,
   section: string,
@@ -424,6 +445,14 @@ export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): Corpus
         return reconstructAbstract(work.abstract_inverted_index);
       }
       return '';
+    },
+
+    async get_references(paper_id: string): Promise<string[]> {
+      const work = await fetchWork(paper_id);
+      if (!work || !Array.isArray(work.referenced_works)) return [];
+      return work.referenced_works
+        .map((ref: unknown) => (typeof ref === 'string' ? normalizeOpenAlexId(ref) : ''))
+        .filter(Boolean);
     },
   };
 }
