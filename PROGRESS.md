@@ -46,12 +46,11 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 
 - [x] Starter code exists: `src/services/corpusService.ts` (call budget, citation-edge helper).
 - [x] Pushed 12/15, merged 12/16 (PR #1): OpenAlex adapter, deduplication, relevance filter.
-- [ ] The default closed-corpus backend is still empty placeholders (`TODO (Member 1)`).
-- [ ] **Keep OpenAlex out of the benchmark path** (D2): `retrieveCorpusForTopic` now defaults to OpenAlex, whose `W...` IDs the scorer counts as hallucinated. `server/member2/benchToolsBackend.ts` is a ready closed-corpus backend for `corpusService` (optional).
+- [x] **Keep OpenAlex out of the benchmark path** (D2): `corpusService.ts` is closed-corpus by default; OpenAlex is only passed explicitly by the web dashboard (`src/App.tsx`).
 - [x] Fix the team test broken by PR #1 (I8).
-- [ ] Solver for `find_papers`: search with several phrasings, check abstracts, return `ranked_ids` (at most 10). Return an empty list or abstain on trap topics.
-- [ ] Solver for `citation_links`: for each paper, read its References and match them against the other papers' titles. Return `edges`.
-- [ ] Optional: reuse `server/member2/toolsClient.ts`, which already talks to the benchmark tools.
+- [x] Solver for `find_papers`: `server/member1/solver.ts` runs multi-phrasing search, checks abstracts via `get_metadata`, filters off-topic traps, and returns `{ ranked_ids }` (at most 10).
+- [x] Solver for `citation_links`: `server/member1/solver.ts` reads each paper's References within the 15-call budget and matches arXiv IDs + normalized titles/authors, returning `{ edges }`.
+- [x] Wired into `server.ts` via `mountBenchRoutes(app, { member1: solveMember1Task })`.
 
 ### Member 2: paper analysis and AI Q&A (this machine)
 **Goal:** solve `comparison_table`, `grounded_claims` and `followup_questions` with Gemini, and verify every claim before it leaves the agent.

@@ -392,6 +392,7 @@ export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): Corpus
     async search(query: string, k = 8): Promise<CorpusSearchHit[]> {
       const url =
         `https://api.openalex.org/works?search=${encodeURIComponent(query)}` +
+        `&filter=has_abstract:true` +
         `&per-page=${Math.min(Math.max(k * 2, 5), 25)}&mailto=${encodeURIComponent(mailto)}`;
       const res = await fetch(url);
       if (!res.ok) return [];

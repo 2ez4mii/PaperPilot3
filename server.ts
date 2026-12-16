@@ -17,16 +17,33 @@ import {
 } from './src/utils/paperpilotUtils';
 import { numbersBacked } from './server/member2/grounding';
 import { mountBenchRoutes } from './server/member2/benchRoutes';
-
-// Edited here to import the solveMember1Task function from the member1 solver module
-import { mountBenchRoutes } from './server/member2/benchRoutes';
 import { solveMember1Task } from './server/member1/solver';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
-const MODEL_NAME = 'gemini-3.5-flash-lite';
+const MODEL_NAME = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+
+async function generateWithRetry<T>(fn: () => Promise<T>, maxAttempts = 4): Promise<T> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      const retryable = /\b(429|500|503|504)\b|RESOURCE_EXHAUSTED|UNAVAILABLE|overloaded|deadline/i.test(msg);
+      const dailyQuota = /PerDay|per day|daily/i.test(msg);
+      if (!retryable || dailyQuota || attempt === maxAttempts - 1) {
+        break;
+      }
+      const delayMs = Math.min(1500 * 2 ** attempt, 12_000);
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+}
 
 function createGeminiClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -180,17 +197,13 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '4mb' }));
 
-  // Edited here to mount the bench routes with the solveMember1Task function passed in as the member1 solver
-  mountBenchRoutes(app, { member1: solveMember1Task });
-
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, model: MODEL_NAME });
   });
 
-  // Mount PaperPilot-Bench GET /health and POST /solve routes on the same Express server
-  // Pass { member1 } here once Member 1's find_papers / citation_links solver is ready.
+  // Mount PaperPilot-Bench GET /health and POST /solve routes with Member 1 & Member 2 solvers
   try {
-    mountBenchRoutes(app);
+    mountBenchRoutes(app, { member1: solveMember1Task });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.warn(`[bench] Skipping PaperPilot-Bench routes: ${message}`);
@@ -252,10 +265,11 @@ async function startServer() {
         `CLOSED-CORPUS RETRIEVED PAPERS (VALID PAPER_IDS: ${validIds.join(', ')}):\n\n${corpusContext}`,
       ].join('\n\n');
 
-      const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: prompt,
-        config: {
+      const response = await generateWithRetry(() =>
+        ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: prompt,
+          config: {
           systemInstruction: [
             'You are PaperPilot, a strictly grounded academic research synthesis engine.',
             'MANDATORY GROUNDING RULES:',
@@ -320,7 +334,8 @@ async function startServer() {
             ],
           },
         },
-      });
+        }),
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         abstained?: boolean;
@@ -404,13 +419,14 @@ async function startServer() {
       const corpusContext = buildCorpusContext(papers, sectionTexts);
       const validIds = papers.map((p) => p.paper_id);
 
-      const response = await ai.models.generateContent({
-        model: MODEL_NAME,
-        contents: [
-          `FOLLOW-UP QUESTION:\n${question}`,
-          `LOADED CLOSED-CORPUS PAPERS (VALID PAPER_IDS: ${validIds.join(', ')}):\n\n${corpusContext}`,
-        ].join('\n\n'),
-        config: {
+      const response = await generateWithRetry(() =>
+        ai.models.generateContent({
+          model: MODEL_NAME,
+          contents: [
+            `FOLLOW-UP QUESTION:\n${question}`,
+            `LOADED CLOSED-CORPUS PAPERS (VALID PAPER_IDS: ${validIds.join(', ')}):\n\n${corpusContext}`,
+          ].join('\n\n'),
+          config: {
           systemInstruction: [
             'You are PaperPilot, a strictly grounded academic colleague answering follow-up questions over a closed corpus.',
             '1. If the loaded papers do not contain evidence to answer the question, set abstained=true with a concise abstain_reason and return empty answer and claims.',
@@ -444,7 +460,8 @@ async function startServer() {
             required: ['abstained', 'abstain_reason', 'answer', 'claims', 'followup_questions'],
           },
         },
-      });
+        }),
+      );
 
       const parsed = JSON.parse((response.text ?? '{}').trim()) as {
         abstained?: boolean;

@@ -3,329 +3,781 @@
  *
  * Connects to PaperPilot-Bench via `mountBenchRoutes(app, { member1: solveMember1Task })`:
  * - Uses only the closed-corpus tools (`search`, `get_metadata`, `list_sections`, `read`)
- *   via `createBenchToolsBackend(toolsUrl)` — zero external APIs (no OpenAlex).
+ *   against `{tools_url}` — zero external APIs (no OpenAlex).
  * - Enforces the per-query tool-call budget (`maxToolCalls`, default 15).
- * - Deduplicates search hits and hydrated metadata by `paper_id` and normalized title.
- * - Verifies all `citation_links` edges strictly against known in-corpus paper IDs,
- *   abstaining cleanly when no relevant papers or verified citation edges exist.
+ * - `find_papers`: runs multi-phrasing search, hydrates top abstracts via `get_metadata`,
+ *   ranks by combined retrieval + lexical relevance, abstains cleanly on off-topic traps,
+ *   and returns `{ ranked_ids }` (at most 10 corpus IDs).
+ * - `citation_links`: reads each paper's References (via full-paper `read` when available,
+ *   falling back to `list_sections` + `read`) and matches references against candidate
+ *   papers' arXiv IDs and normalized titles/authors, returning `{ edges }`.
  */
 
-import type { CitationEdge, CorpusSearchHit, PaperMetadata } from '../../src/types/paperpilot';
+import type { CitationEdge, PaperMetadata } from '../../src/types/paperpilot';
 import { extractInCorpusCitationEdges } from '../../src/utils/paperpilotUtils';
-import { createBenchToolsBackend } from '../member2/benchToolsBackend';
+import { normalizeForMatch } from '../member2/grounding';
 import type { BenchTask, SolveResult } from '../member2/solvers';
 import { MEMBER1_TASK_TYPES } from '../member2/devAgentServer';
 
 export interface Member1SolverOptions {
-    maxToolCalls: number | null;
+  maxToolCalls: number | null;
+  fetchImpl?: FetchLike;
 }
+
+export type FetchLike = (
+  url: string,
+  init: { method: string; headers: Record<string, string>; body: string; signal?: AbortSignal },
+) => Promise<{
+  ok: boolean;
+  status: number;
+  json(): Promise<unknown>;
+}>;
+
+interface RawSearchHit {
+  paper_id: string;
+  title: string;
+  section: string;
+  snippet: string;
+  score: number;
+}
+
+const MAX_FIND_PAPERS = 10;
+
+const STOP_WORDS = new Set([
+  'a', 'an', 'the', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
+  'by', 'from', 'as', 'into', 'about', 'between', 'through', 'during', 'before', 'after',
+  'above', 'below', 'under', 'over', 'again', 'further', 'then', 'once', 'here', 'there',
+  'when', 'where', 'why', 'how', 'all', 'any', 'both', 'each', 'few', 'more', 'most',
+  'other', 'some', 'such', 'no', 'nor', 'not', 'only', 'own', 'same', 'so', 'than', 'too',
+  'very', 'can', 'will', 'just', 'should', 'now', 'is', 'are', 'was', 'were', 'be', 'been',
+  'being', 'have', 'has', 'had', 'do', 'does', 'did', 'that', 'this', 'these', 'those',
+  'which', 'what', 'who', 'whom', 'whose', 'their', 'its', 'our', 'we', 'they', 'it',
+  'paper', 'papers', 'study', 'studies', 'work', 'works', 'research', 'article', 'articles',
+  'find', 'list', 'identify', 'retrieve', 'search', 'relevant', 'related', 'recent',
+  'method', 'methods', 'approach', 'approaches', 'technique', 'techniques', 'model', 'models',
+  'system', 'systems', 'framework', 'frameworks', 'using', 'used', 'use', 'based', 'via',
+  'towards', 'toward', 'evaluating', 'evaluation', 'benchmark', 'benchmarks', 'analysis',
+  'survey', 'review', 'propose', 'proposed', 'new', 'novel', 'improve', 'improved', 'improving',
+]);
 
 function str(v: unknown): string {
-    return typeof v === 'string' ? v.trim() : v === null || v === undefined ? '' : String(v).trim();
+  return typeof v === 'string' ? v.trim() : v === null || v === undefined ? '' : String(v).trim();
 }
 
-function normalizeTitle(title: string): string {
-    return title
-        .toLowerCase()
-        .replace(/[^a-z0-9\s]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+function stripArxivVersion(id: string): string {
+  return id.replace(/v\d+$/i, '');
 }
 
-function deduplicateHits(hits: CorpusSearchHit[]): CorpusSearchHit[] {
-    const seen = new Set<string>();
-    const out: CorpusSearchHit[] = [];
-    for (const h of hits) {
-        const id = str(h.paper_id);
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        out.push({ ...h, paper_id: id });
+function tokenizeContent(text: string): string[] {
+  const norm = normalizeForMatch(text)
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!norm) return [];
+
+  const tokens: string[] = [];
+  for (const raw of norm.split(' ')) {
+    const parts = raw.includes('-') ? [raw.replace(/-/g, ''), ...raw.split('-')] : [raw];
+    for (const part of parts) {
+      if (part.length < 2) continue;
+      if (STOP_WORDS.has(part)) continue;
+      tokens.push(part);
     }
-    return out;
+  }
+  return tokens;
 }
 
-function deduplicatePapers(papers: PaperMetadata[]): PaperMetadata[] {
-    const seenIds = new Set<string>();
-    const seenTitles = new Set<string>();
-    const out: PaperMetadata[] = [];
-    for (const p of papers) {
-        const id = str(p.paper_id);
-        if (!id || seenIds.has(id)) continue;
-        const normTitle = normalizeTitle(p.title || '');
-        if (normTitle && seenTitles.has(normTitle)) continue;
-        seenIds.add(id);
-        if (normTitle) seenTitles.add(normTitle);
-        out.push({ ...p, paper_id: id });
+function stemToken(token: string): string {
+  if (token.length <= 4) return token;
+  return token
+    .replace(/(?:ing|ed|es|ies|s)$/i, (m) => (m.toLowerCase() === 'ies' ? 'y' : ''))
+    .toLowerCase();
+}
+
+function uniqueContentTerms(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const tok of tokenizeContent(text)) {
+    const stemmed = stemToken(tok);
+    if (stemmed.length < 2 || seen.has(stemmed)) continue;
+    seen.add(stemmed);
+    out.push(stemmed);
+  }
+  return out;
+}
+
+function extractBigrams(tokens: string[]): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    out.push(`${tokens[i]} ${tokens[i + 1]}`);
+  }
+  return out;
+}
+
+function buildSearchQueries(rawQuery: string): string[] {
+  const clean = rawQuery.replace(/\s+/g, ' ').trim();
+  if (!clean) return [];
+
+  const queries: string[] = [clean];
+  const seen = new Set<string>([clean.toLowerCase()]);
+
+  // 2nd phrasing: strip conversational framing and keep focused content terms
+  const contentWords = tokenizeContent(clean);
+  if (contentWords.length >= 2) {
+    const focused = Array.from(new Set(contentWords)).join(' ');
+    if (focused && !seen.has(focused.toLowerCase())) {
+      seen.add(focused.toLowerCase());
+      queries.push(focused);
     }
-    return out;
+  }
+
+  // 3rd phrasing (only for long queries): top 5 most distinctive (longest) content words
+  if (contentWords.length >= 6) {
+    const distinctive = Array.from(new Set(contentWords))
+      .sort((a, b) => b.length - a.length)
+      .slice(0, 5)
+      .join(' ');
+    if (distinctive && !seen.has(distinctive.toLowerCase())) {
+      seen.add(distinctive.toLowerCase());
+      queries.push(distinctive);
+    }
+  }
+
+  return queries.slice(0, 3);
 }
 
 function extractTopicText(input: Record<string, unknown>): string {
-    for (const key of ['query', 'topic', 'question', 'prompt', 'title']) {
-        const val = str(input[key]);
-        if (val) return val;
-    }
-    return '';
+  for (const key of ['query', 'topic', 'question', 'prompt', 'description', 'title']) {
+    const val = str(input[key]);
+    if (val) return val;
+  }
+  return '';
 }
 
 function extractSeedPaperIds(input: Record<string, unknown>): string[] {
-    const rawList = Array.isArray(input.paper_ids)
-        ? input.paper_ids
-        : Array.isArray(input.papers)
-            ? input.papers
-            : [];
-    const ids: string[] = [];
-    const seen = new Set<string>();
-    for (const item of rawList) {
-        const id =
-            typeof item === 'string'
-                ? str(item)
-                : item && typeof item === 'object'
-                    ? str((item as Record<string, unknown>).paper_id ?? (item as Record<string, unknown>).id)
-                    : '';
-        if (id && !seen.has(id)) {
-            seen.add(id);
-            ids.push(id);
-        }
+  const rawList = Array.isArray(input.paper_ids)
+    ? input.paper_ids
+    : Array.isArray(input.papers)
+      ? input.papers
+      : [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawList) {
+    const id =
+      typeof item === 'string'
+        ? str(item)
+        : item && typeof item === 'object'
+          ? str((item as Record<string, unknown>).paper_id ?? (item as Record<string, unknown>).id)
+          : '';
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
     }
-    return ids;
+  }
+  return ids;
+}
+
+function scorePaperRelevance(
+  queryTerms: string[],
+  queryBigrams: string[],
+  paper: { title: string; abstract: string; snippets: string[] },
+): { matchedCount: number; coverage: number; titleMatches: number; bigramMatches: number; lexicalScore: number } {
+  if (queryTerms.length === 0) {
+    return { matchedCount: 0, coverage: 1, titleMatches: 0, bigramMatches: 0, lexicalScore: 0 };
+  }
+
+  const titleText = normalizeForMatch(paper.title);
+  const fullText = normalizeForMatch([paper.title, paper.abstract, ...paper.snippets].join(' '));
+  const titleTokenSet = new Set(uniqueContentTerms(paper.title));
+  const fullTokenSet = new Set(uniqueContentTerms(fullText));
+
+  let matchedCount = 0;
+  let titleMatches = 0;
+  let weightedSum = 0;
+  let totalWeight = 0;
+
+  for (const term of queryTerms) {
+    const weight = term.length >= 6 ? 1.5 : 1.0;
+    totalWeight += weight;
+
+    const inTitle = titleTokenSet.has(term) || (term.length >= 4 && titleText.includes(term));
+    const inFull = inTitle || fullTokenSet.has(term) || (term.length >= 4 && fullText.includes(term));
+    if (inFull) {
+      matchedCount += 1;
+      weightedSum += weight;
+    }
+    if (inTitle) {
+      titleMatches += 1;
+    }
+  }
+
+  let bigramMatches = 0;
+  for (const bg of queryBigrams) {
+    if (fullText.includes(bg)) {
+      bigramMatches += 1;
+    }
+  }
+
+  const coverage = totalWeight > 0 ? weightedSum / totalWeight : 0;
+  const lexicalScore =
+    coverage * 2.0 +
+    (titleMatches / Math.max(1, queryTerms.length)) * 1.2 +
+    Math.min(bigramMatches, 3) * 0.35;
+
+  return { matchedCount, coverage, titleMatches, bigramMatches, lexicalScore };
+}
+
+function firstAuthorLastName(authors: string[]): string {
+  if (!authors.length) return '';
+  const first = authors[0].trim();
+  if (!first) return '';
+  if (first.includes(',')) {
+    return normalizeForMatch(first.split(',')[0]).replace(/[^a-z0-9\s]/g, '').trim();
+  }
+  const parts = first.split(/\s+/).filter(Boolean);
+  const last = parts[parts.length - 1] ?? '';
+  return normalizeForMatch(last).replace(/[^a-z0-9\s]/g, '').trim();
+}
+
+function extractReferencesBlock(fullText: string): string {
+  if (!fullText) return '';
+  const blocks = fullText.split(/\n\n(?=## )/);
+  const refBlocks = blocks.filter((block) => {
+    const header = block.split('\n', 1)[0] ?? '';
+    return /^##\s*(?:\d+\.?\s*)?(?:references|bibliography|works cited)/i.test(header);
+  });
+  if (refBlocks.length > 0) {
+    return refBlocks.join('\n\n');
+  }
+
+  // Fallback for plain text without markdown headings
+  const match = fullText.match(/\n(?:\d+\.?\s*)?(?:REFERENCES|References|Bibliography)\s*\n([\s\S]+)$/);
+  if (match && match[1]) {
+    return match[1];
+  }
+  return fullText;
+}
+
+function extractTitleFromFullText(fullText: string): string {
+  if (!fullText) return '';
+  const blocks = fullText.split(/\n\n(?=## )/);
+  for (const block of blocks) {
+    const lines = block.split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length < 2) continue;
+    if (/^##\s*(?:title and abstract|front matter)/i.test(lines[0])) {
+      const candidate = lines[1].replace(/^title:\s*/i, '').trim();
+      if (candidate.length >= 4 && candidate.length <= 260) {
+        return candidate;
+      }
+    }
+  }
+  return '';
+}
+
+function hasArxivIdMention(text: string, citedId: string): boolean {
+  const base = stripArxivVersion(citedId);
+  if (!base || base.length < 4) return false;
+  const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = new RegExp(`(^|[^a-zA-Z0-9._-])${escaped}(?:v\\d+)?(?![a-zA-Z0-9])`, 'i');
+  return pattern.test(text);
+}
+
+function containsWord(haystack: string, word: string): boolean {
+  if (!word) return false;
+  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`\\b${escaped}\\b`, 'i').test(haystack);
+}
+
+/**
+ * Checks whether a citing paper's references/body text cites `citedPaper`
+ * via either explicit arXiv ID or normalized title (+ author verification for short/partial titles).
+ */
+export function doesTextCitePaper(
+  citingFullText: string,
+  citingReferencesText: string,
+  citedPaper: { paper_id: string; title: string; authors: string[]; year: number },
+): boolean {
+  if (!citingFullText && !citingReferencesText) return false;
+
+  // 1. Direct arXiv ID mention anywhere in references or full body
+  if (
+    hasArxivIdMention(citingReferencesText, citedPaper.paper_id) ||
+    hasArxivIdMention(citingFullText, citedPaper.paper_id)
+  ) {
+    return true;
+  }
+
+  const refSource = citingReferencesText || citingFullText;
+  const normRef = normalizeForMatch(refSource);
+  const cleanTitle = normalizeForMatch(citedPaper.title).replace(/[^\w\s-]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleanTitle || !normRef) return false;
+
+  const normRefAlpha = normRef.replace(/[^\w\s-]/g, ' ').replace(/\s+/g, ' ');
+  const authorLast = firstAuthorLastName(citedPaper.authors);
+  const titleWords = cleanTitle.split(' ').filter(Boolean);
+
+  // 2. Full normalized title match in References
+  if (titleWords.length >= 3 && cleanTitle.length >= 16) {
+    if (normRefAlpha.includes(cleanTitle)) {
+      return true;
+    }
+  } else if (cleanTitle.length >= 3 && authorLast.length >= 2) {
+    // Short title (e.g. "BERT", "LoRA", "REALM"): require title + first author nearby in References
+    const escapedTitle = cleanTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const titleRegex = new RegExp(`\\b${escapedTitle}\\b`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = titleRegex.exec(normRefAlpha)) !== null) {
+      const start = Math.max(0, m.index - 220);
+      const end = Math.min(normRefAlpha.length, m.index + cleanTitle.length + 220);
+      const windowText = normRefAlpha.slice(start, end);
+      if (containsWord(windowText, authorLast)) {
+        return true;
+      }
+    }
+  }
+
+  // 3. Main title before subtitle colon (e.g. "Main Title: Detailed Subtitle") + author/year check
+  if (citedPaper.title.includes(':')) {
+    const mainPart = normalizeForMatch(citedPaper.title.split(':')[0])
+      .replace(/[^\w\s-]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const mainWords = mainPart.split(' ').filter(Boolean);
+    if (mainWords.length >= 4 && mainPart.length >= 20) {
+      const idx = normRefAlpha.indexOf(mainPart);
+      if (idx !== -1) {
+        if (!authorLast || authorLast.length < 2) return true;
+        const win = normRefAlpha.slice(Math.max(0, idx - 260), Math.min(normRefAlpha.length, idx + mainPart.length + 260));
+        if (containsWord(win, authorLast) || (citedPaper.year > 0 && win.includes(String(citedPaper.year)))) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // 4. Token-window fuzzy match for PDF-mangled reference titles (>= 3 distinctive terms)
+  const distinctive = uniqueContentTerms(citedPaper.title).filter((t) => t.length >= 4);
+  if (distinctive.length >= 3 && authorLast.length >= 2) {
+    const escapedAuthor = authorLast.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const authorRegex = new RegExp(`\\b${escapedAuthor}\\b`, 'g');
+    let m: RegExpExecArray | null;
+    while ((m = authorRegex.exec(normRefAlpha)) !== null) {
+      const win = normRefAlpha.slice(Math.max(0, m.index - 120), Math.min(normRefAlpha.length, m.index + 360));
+      const matched = distinctive.filter((t) => win.includes(t)).length;
+      if (matched >= Math.max(3, Math.ceil(distinctive.length * 0.75))) {
+        return true;
+      }
+    }
+  }
+
+  return false;
 }
 
 export async function solveMember1Task(
-    task: BenchTask,
-    toolsUrl: string,
-    opts: Member1SolverOptions,
+  task: BenchTask,
+  toolsUrl: string,
+  opts: Member1SolverOptions,
 ): Promise<SolveResult> {
-    if (!(MEMBER1_TASK_TYPES as readonly string[]).includes(task.type)) {
-        throw new Error(`task type ${task.type} is not a Member 1 task`);
+  if (!(MEMBER1_TASK_TYPES as readonly string[]).includes(task.type)) {
+    throw new Error(`task type ${task.type} is not a Member 1 task`);
+  }
+
+  const fetchImpl: FetchLike = opts.fetchImpl ?? (fetch as unknown as FetchLike);
+  const baseUrl = toolsUrl.replace(/\/+$/, '');
+  const maxCalls = opts.maxToolCalls === null ? Number.POSITIVE_INFINITY : Math.max(0, opts.maxToolCalls);
+  let calls = 0;
+  const toolLog: string[] = [];
+  const cache = new Map<string, unknown>();
+  const knownIds = new Set<string>();
+
+  const budgetLeft = () => (Number.isFinite(maxCalls) ? Math.max(0, maxCalls - calls) : Number.POSITIVE_INFINITY);
+  const canCall = () => calls < maxCalls;
+
+  async function invokeTool(name: string, args: Record<string, unknown>): Promise<unknown> {
+    const cacheKey = `${name}:${JSON.stringify(Object.keys(args).sort().map((k) => [k, args[k]]))}`;
+    if (cache.has(cacheKey)) {
+      toolLog.push(`${name}(${JSON.stringify(args)}) (cached)`);
+      return cache.get(cacheKey);
+    }
+    if (!canCall()) return undefined;
+    calls += 1;
+    try {
+      const resp = await fetchImpl(`${baseUrl}/${name}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(args),
+        signal: AbortSignal.timeout(60_000),
+      });
+      const payload = (await resp.json()) as { result?: unknown; error?: string } | null;
+      const ok = Boolean(resp.ok && payload && payload.error === undefined && 'result' in payload);
+      toolLog.push(`${name}(${JSON.stringify(args)})${ok ? '' : ' -> error'}`);
+      if (!ok) return undefined;
+      cache.set(cacheKey, payload!.result);
+      return payload!.result;
+    } catch {
+      toolLog.push(`${name}(${JSON.stringify(args)}) -> error`);
+      return undefined;
+    }
+  }
+
+  async function callSearch(query: string, k: number): Promise<RawSearchHit[]> {
+    const res = await invokeTool('search', { query, k });
+    if (!Array.isArray(res)) return [];
+    const hits: RawSearchHit[] = [];
+    for (const raw of res as Array<Record<string, unknown>>) {
+      const id = str(raw?.paper_id);
+      if (!id) continue;
+      knownIds.add(id);
+      hits.push({
+        paper_id: id,
+        title: str(raw?.title),
+        section: str(raw?.section),
+        snippet: str(raw?.snippet),
+        score: typeof raw?.score === 'number' ? raw.score : 0,
+      });
+    }
+    return hits;
+  }
+
+  async function callGetMetadata(paperId: string): Promise<PaperMetadata | null> {
+    const res = await invokeTool('get_metadata', { paper_id: paperId });
+    if (!res || typeof res !== 'object') return null;
+    const m = res as Record<string, unknown>;
+    const id = str(m.paper_id) || paperId;
+    knownIds.add(id);
+    return {
+      paper_id: id,
+      title: str(m.title),
+      authors: Array.isArray(m.authors) ? m.authors.map(str).filter(Boolean) : [],
+      year: typeof m.year === 'number' ? m.year : Number(m.year) || 0,
+      abstract: str(m.abstract),
+      sections: [],
+    };
+  }
+
+  async function callListSections(paperId: string): Promise<string[]> {
+    const res = await invokeTool('list_sections', { paper_id: paperId });
+    knownIds.add(paperId);
+    return Array.isArray(res) ? res.map(str).filter(Boolean) : [];
+  }
+
+  async function callRead(paperId: string, section?: string): Promise<string> {
+    const args: Record<string, unknown> = section ? { paper_id: paperId, section } : { paper_id: paperId };
+    const res = await invokeTool('read', args);
+    knownIds.add(paperId);
+    return typeof res === 'string' ? res : '';
+  }
+
+  const baseTrace = () => ({
+    agent: 'paperpilot-member1',
+    task_type: task.type,
+    steps: calls,
+    budget_limit: opts.maxToolCalls,
+    tool_log: toolLog,
+  });
+
+  const input = (task.input ?? {}) as Record<string, unknown>;
+
+  // ---------------------------------------------------------------- find_papers
+  if (task.type === 'find_papers') {
+    const query = extractTopicText(input);
+    const limitRaw = Number(input.k ?? input.top_k ?? input.limit ?? MAX_FIND_PAPERS);
+    const maxResults =
+      Number.isFinite(limitRaw) && limitRaw > 0
+        ? Math.min(Math.floor(limitRaw), MAX_FIND_PAPERS)
+        : MAX_FIND_PAPERS;
+
+    if (!query) {
+      return {
+        abstain: true,
+        output: { reason: 'No query or topic provided for find_papers.' },
+        trace: baseTrace(),
+      };
     }
 
-    const maxCalls = opts.maxToolCalls === null ? Number.POSITIVE_INFINITY : Math.max(0, opts.maxToolCalls);
-    let calls = 0;
-    const toolLog: string[] = [];
-    const knownIds = new Set<string>();
-    const rawBackend = createBenchToolsBackend(toolsUrl);
+    const searchQueries = buildSearchQueries(query);
+    const candidates = new Map<
+      string,
+      {
+        paper_id: string;
+        title: string;
+        abstract: string;
+        snippets: string[];
+        rrfScore: number;
+        maxRawScore: number;
+        hitCount: number;
+      }
+    >();
 
-    const canCall = () => calls < maxCalls;
+    for (const q of searchQueries) {
+      if (!canCall()) break;
+      const hits = await callSearch(q, 12);
+      const seenInQuery = new Set<string>();
+      hits.forEach((hit, rankIdx) => {
+        const existing = candidates.get(hit.paper_id);
+        const rrfBoost = seenInQuery.has(hit.paper_id) ? 0 : 1 / (20 + rankIdx + 1);
+        seenInQuery.add(hit.paper_id);
 
-    async function callSearch(query: string, k: number): Promise<CorpusSearchHit[]> {
-        if (!canCall()) return [];
-        calls += 1;
-        const res = await rawBackend.search(query, k);
-        toolLog.push(`search(${JSON.stringify({ query, k })})`);
-        for (const hit of res) {
-            if (hit.paper_id) knownIds.add(str(hit.paper_id));
+        if (existing) {
+          existing.rrfScore += rrfBoost;
+          existing.maxRawScore = Math.max(existing.maxRawScore, hit.score);
+          existing.hitCount += 1;
+          if (!existing.title && hit.title) existing.title = hit.title;
+          if (hit.snippet && !existing.snippets.includes(hit.snippet)) {
+            existing.snippets.push(hit.snippet);
+          }
+        } else {
+          candidates.set(hit.paper_id, {
+            paper_id: hit.paper_id,
+            title: hit.title,
+            abstract: '',
+            snippets: hit.snippet ? [hit.snippet] : [],
+            rrfScore: rrfBoost,
+            maxRawScore: hit.score,
+            hitCount: 1,
+          });
         }
-        return res;
+      });
     }
 
-    async function callGetMetadata(paperId: string): Promise<PaperMetadata | null> {
-        if (!canCall()) return null;
-        calls += 1;
-        const res = await rawBackend.get_metadata(paperId);
-        toolLog.push(`get_metadata(${JSON.stringify({ paper_id: paperId })})`);
-        if (res?.paper_id) knownIds.add(str(res.paper_id));
-        return res;
+    if (candidates.size === 0) {
+      return {
+        abstain: true,
+        output: { reason: `No matching papers found in the closed corpus for "${query}".` },
+        trace: baseTrace(),
+      };
     }
 
-    async function callListSections(paperId: string): Promise<string[]> {
-        if (!canCall()) return [];
-        calls += 1;
-        const res = await rawBackend.list_sections(paperId);
-        toolLog.push(`list_sections(${JSON.stringify({ paper_id: paperId })})`);
-        knownIds.add(paperId);
-        return res;
+    // Hydrate top candidates with get_metadata within remaining tool budget so we can inspect abstracts
+    const preRanked = [...candidates.values()].sort(
+      (a, b) => b.rrfScore - a.rrfScore || b.maxRawScore - a.maxRawScore,
+    );
+    const hydrateCount = Math.min(preRanked.length, maxResults, budgetLeft());
+    for (const cand of preRanked.slice(0, hydrateCount)) {
+      if (!canCall()) break;
+      const meta = await callGetMetadata(cand.paper_id);
+      if (meta) {
+        if (meta.title) cand.title = meta.title;
+        if (meta.abstract) cand.abstract = meta.abstract;
+      }
     }
 
-    async function callRead(paperId: string, section: string): Promise<string> {
-        if (!canCall()) return '';
-        calls += 1;
-        const res = await rawBackend.read(paperId, section);
-        toolLog.push(`read(${JSON.stringify({ paper_id: paperId, section })})`);
-        knownIds.add(paperId);
-        return res;
-    }
+    // Score relevance and detect off-topic trap queries
+    const queryTerms = uniqueContentTerms(query);
+    const queryBigrams = extractBigrams(tokenizeContent(query));
 
-    const baseTrace = () => ({
-        agent: 'paperpilot-member1',
-        task_type: task.type,
-        steps: calls,
-        budget_limit: opts.maxToolCalls,
-        tool_log: toolLog,
+    const scored = preRanked.map((cand) => {
+      const rel = scorePaperRelevance(queryTerms, queryBigrams, cand);
+      const combinedScore = rel.lexicalScore + cand.rrfScore * 12 + Math.min(cand.hitCount, 4) * 0.1;
+      return { cand, rel, combinedScore };
     });
 
-    const input = (task.input ?? {}) as Record<string, unknown>;
+    scored.sort((a, b) => b.combinedScore - a.combinedScore);
 
-    if (task.type === 'find_papers') {
-        const query = extractTopicText(input);
-        const limitRaw = Number(input.k ?? input.top_k ?? input.limit ?? 6);
-        const k = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 10) : 6;
+    // Trap detection: require genuine lexical grounding in title/abstract/snippets
+    const minTermsRequired = queryTerms.length >= 3 ? 2 : queryTerms.length >= 1 ? 1 : 0;
+    const relevant = scored.filter(({ rel }) => {
+      if (queryTerms.length === 0) return true;
+      if (rel.bigramMatches >= 1 && rel.matchedCount >= 1) return true;
+      if (rel.matchedCount >= minTermsRequired && rel.coverage >= 0.3) return true;
+      if (queryTerms.length === 2 && rel.matchedCount >= 1 && rel.titleMatches >= 1) return true;
+      return false;
+    });
 
-        if (!query) {
-            return {
-                abstain: true,
-                output: { reason: 'No query or topic provided for find_papers.' },
-                trace: baseTrace(),
-            };
-        }
-
-        const rawHits = await callSearch(query, k);
-        const hits = deduplicateHits(rawHits).sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
-
-        if (hits.length === 0) {
-            return {
-                abstain: true,
-                output: { reason: `No matching papers found in the closed corpus for "${query}".` },
-                trace: baseTrace(),
-            };
-        }
-
-        const hydrated: PaperMetadata[] = [];
-        for (const hit of hits.slice(0, k)) {
-            if (!canCall()) break;
-            const meta = await callGetMetadata(hit.paper_id);
-            if (meta) {
-                hydrated.push(meta);
-            } else {
-                hydrated.push({
-                    paper_id: hit.paper_id,
-                    title: '',
-                    authors: [],
-                    year: 0,
-                    abstract: hit.snippet ?? '',
-                    sections: [],
-                });
-            }
-        }
-
-        const papers = deduplicatePapers(hydrated);
-        if (papers.length === 0) {
-            return {
-                abstain: true,
-                output: { reason: 'Could not verify any corpus paper metadata.' },
-                trace: baseTrace(),
-            };
-        }
-
-        const scoreMap = new Map(hits.map((h) => [h.paper_id, h.score ?? 0]));
-        const formatted = papers.map((p) => ({
-            paper_id: p.paper_id,
-            title: p.title,
-            authors: p.authors,
-            year: p.year,
-            abstract: p.abstract,
-            score: scoreMap.get(p.paper_id) ?? 0,
-        }));
-
-        return {
-            abstain: false,
-            output: {
-                papers: formatted,
-                paper_ids: formatted.map((p) => p.paper_id),
-            },
-            trace: {
-                ...baseTrace(),
-                checks: {
-                    hits_found: hits.length,
-                    papers_returned: formatted.length,
-                },
-            },
-        };
-    }
-
-    // task.type === 'citation_links'
-    const seedIds = extractSeedPaperIds(input);
-    for (const id of seedIds) knownIds.add(id);
-
-    let candidateIds = [...seedIds];
-    if (candidateIds.length === 0) {
-        const query = extractTopicText(input);
-        if (!query) {
-            return {
-                abstain: true,
-                output: { reason: 'No paper IDs or query provided for citation_links.' },
-                trace: baseTrace(),
-            };
-        }
-        const hits = deduplicateHits(await callSearch(query, 6));
-        candidateIds = hits.map((h) => h.paper_id);
-    }
-
-    if (candidateIds.length === 0) {
-        return {
-            abstain: true,
-            output: { reason: 'No candidate papers found in the closed corpus for citation_links.' },
-            trace: baseTrace(),
-        };
-    }
-
-    const sectionTexts: Record<string, Record<string, string>> = {};
-    for (const paperId of candidateIds) {
-        if (!canCall()) break;
-        sectionTexts[paperId] = {};
-        const sections = await callListSections(paperId);
-        const refOrBody = sections.filter((sec) =>
-            /referen|bibliograph|related|work|intro|method|discuss|conclu/i.test(sec),
-        );
-        const targetSections = (refOrBody.length > 0 ? refOrBody : sections).slice(0, 2);
-        for (const sec of targetSections) {
-            if (!canCall()) break;
-            const text = await callRead(paperId, sec);
-            if (text) {
-                sectionTexts[paperId][sec] = text;
-            }
-        }
-    }
-
-    const rawEdges: CitationEdge[] = [];
-    const validIds = new Set<string>([...knownIds, ...candidateIds]);
-    const allIds = Array.from(validIds);
-
-    for (const [citingId, sections] of Object.entries(sectionTexts)) {
-        const combined = Object.values(sections).join('\n');
-        if (!combined) continue;
-        for (const citedId of allIds) {
-            if (citedId === citingId) continue;
-            if (combined.includes(citedId)) {
-                rawEdges.push([citingId, citedId]);
-            }
-        }
-    }
-
-    const edges = extractInCorpusCitationEdges(rawEdges, validIds);
-    if (edges.length === 0) {
-        return {
-            abstain: true,
-            output: { reason: 'No in-corpus citation links could be verified from the inspected sections.' },
-            trace: {
-                ...baseTrace(),
-                checks: {
-                    candidate_papers: candidateIds.length,
-                    edges_verified: 0,
-                },
-            },
-        };
-    }
-
-    const links = edges.map(([source, target]) => ({
-        source,
-        target,
-        citing_paper_id: source,
-        cited_paper_id: target,
-    }));
-
-    return {
-        abstain: false,
+    if (relevant.length === 0) {
+      return {
+        abstain: true,
         output: {
-            edges,
-            links,
+          reason: `None of the retrieved corpus papers meaningfully address "${query}". Abstaining to avoid off-topic recommendations.`,
         },
         trace: {
-            ...baseTrace(),
-            checks: {
-                candidate_papers: candidateIds.length,
-                edges_verified: edges.length,
-            },
+          ...baseTrace(),
+          checks: {
+            queries_run: searchQueries.length,
+            candidates_considered: candidates.size,
+            relevant_kept: 0,
+          },
         },
+      };
+    }
+
+    // Deduplicate by normalized title while preserving rank order
+    const seenTitles = new Set<string>();
+    const ranked_ids: string[] = [];
+    for (const { cand } of relevant) {
+      const normTitle = normalizeForMatch(cand.title);
+      if (normTitle && seenTitles.has(normTitle)) continue;
+      if (normTitle) seenTitles.add(normTitle);
+      ranked_ids.push(cand.paper_id);
+      if (ranked_ids.length >= maxResults) break;
+    }
+
+    return {
+      abstain: false,
+      output: { ranked_ids },
+      trace: {
+        ...baseTrace(),
+        checks: {
+          queries_run: searchQueries.length,
+          candidates_considered: candidates.size,
+          relevant_kept: ranked_ids.length,
+        },
+      },
     };
+  }
+
+  // ---------------------------------------------------------------- citation_links
+  const seedIds = extractSeedPaperIds(input);
+  for (const id of seedIds) knownIds.add(id);
+
+  let candidateIds = [...seedIds];
+  if (candidateIds.length === 0) {
+    const query = extractTopicText(input);
+    if (!query) {
+      return {
+        abstain: true,
+        output: { reason: 'No paper IDs or query provided for citation_links.' },
+        trace: baseTrace(),
+      };
+    }
+    const hits = await callSearch(query, 6);
+    const seen = new Set<string>();
+    for (const h of hits) {
+      if (!seen.has(h.paper_id)) {
+        seen.add(h.paper_id);
+        candidateIds.push(h.paper_id);
+      }
+    }
+  }
+
+  if (candidateIds.length === 0) {
+    return {
+      abstain: true,
+      output: { reason: 'No candidate papers found in the closed corpus for citation_links.' },
+      trace: baseTrace(),
+    };
+  }
+
+  const metadataMap = new Map<string, { paper_id: string; title: string; authors: string[]; year: number }>();
+  const fullTextMap = new Map<string, string>();
+  const refTextMap = new Map<string, string>();
+
+  // Strategy: if 2 * N <= remaining budget, fetch exact metadata + read full paper for each paper (2 calls/paper).
+  // Otherwise prioritize reading each paper first (1 call/paper, which gives both title & References),
+  // then fill metadata with any leftover calls.
+  const canFetchAllMetaAndRead = candidateIds.length * 2 <= budgetLeft();
+
+  if (canFetchAllMetaAndRead) {
+    for (const paperId of candidateIds) {
+      if (!canCall()) break;
+      const meta = await callGetMetadata(paperId);
+      if (meta) {
+        metadataMap.set(paperId, {
+          paper_id: meta.paper_id,
+          title: meta.title,
+          authors: meta.authors,
+          year: meta.year,
+        });
+      }
+    }
+  }
+
+  let papersRead = 0;
+  for (const paperId of candidateIds) {
+    if (!canCall()) break;
+    // Whole-paper read returns all sections (including References) in 1 call.
+    let fullText = await callRead(paperId);
+    let refText = fullText ? extractReferencesBlock(fullText) : '';
+
+    // Fallback if a backend requires an explicit section name for read()
+    if (!fullText && canCall()) {
+      const sections = await callListSections(paperId);
+      const refSection =
+        sections.find((s) => /referen|bibliograph|works cited/i.test(s)) ??
+        sections.find((s) => /related|intro|method|result|discuss/i.test(s)) ??
+        sections[0];
+      if (refSection && canCall()) {
+        refText = await callRead(paperId, refSection);
+        fullText = refText;
+      }
+    }
+
+    if (fullText || refText) {
+      papersRead += 1;
+      fullTextMap.set(paperId, fullText);
+      refTextMap.set(paperId, refText);
+
+      if (!metadataMap.has(paperId)) {
+        metadataMap.set(paperId, {
+          paper_id: paperId,
+          title: extractTitleFromFullText(fullText),
+          authors: [],
+          year: 0,
+        });
+      }
+    }
+  }
+
+  // If we skipped upfront metadata due to tight budget, hydrate any remaining metadata slots
+  if (!canFetchAllMetaAndRead) {
+    for (const paperId of candidateIds) {
+      if (!canCall()) break;
+      const existing = metadataMap.get(paperId);
+      if (existing && existing.title && existing.authors.length > 0) continue;
+      const meta = await callGetMetadata(paperId);
+      if (meta) {
+        metadataMap.set(paperId, {
+          paper_id: meta.paper_id,
+          title: meta.title,
+          authors: meta.authors,
+          year: meta.year,
+        });
+      }
+    }
+  }
+
+  if (papersRead === 0) {
+    return {
+      abstain: true,
+      output: { reason: 'Could not read any candidate paper sections from the closed corpus.' },
+      trace: baseTrace(),
+    };
+  }
+
+  const validIds = new Set<string>(candidateIds);
+  const rawEdges: CitationEdge[] = [];
+
+  for (const citingId of candidateIds) {
+    const citingFull = fullTextMap.get(citingId) ?? '';
+    const citingRef = refTextMap.get(citingId) ?? '';
+    if (!citingFull && !citingRef) continue;
+
+    for (const citedId of candidateIds) {
+      if (citedId === citingId) continue;
+      const citedMeta = metadataMap.get(citedId) ?? {
+        paper_id: citedId,
+        title: '',
+        authors: [],
+        year: 0,
+      };
+      if (doesTextCitePaper(citingFull, citingRef, citedMeta)) {
+        rawEdges.push([citingId, citedId]);
+      }
+    }
+  }
+
+  const edges = extractInCorpusCitationEdges(rawEdges, validIds);
+
+  return {
+    abstain: false,
+    output: { edges },
+    trace: {
+      ...baseTrace(),
+      checks: {
+        candidate_papers: candidateIds.length,
+        papers_read: papersRead,
+        edges_verified: edges.length,
+      },
+    },
+  };
 }

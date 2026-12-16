@@ -206,8 +206,15 @@ test('extractInCorpusCitationEdges and computeDirectedGraphLayout filter externa
 });
 
 test('exportSurveyMarkdown and exportSurveyJson serialize SurveySession cleanly', () => {
+  const typedColumns = parseCustomColumnsSpec(
+    [
+      'method_family | enum | | Architecture | Training-free, Fine-tuned, Hybrid',
+      'primary_metric | numeric | percent | Primary Benchmark',
+      'key_limitation | text | | Reported Constraint',
+    ].join('\n')
+  );
   const session: SurveySession = {
-    ...createEmptySurveySession(DEFAULT_BLUEPRINT_COLUMNS),
+    ...createEmptySurveySession(typedColumns),
     topic: 'Synthetic Sparse Routing',
     papers: [
       {

@@ -12,16 +12,19 @@ export const MIN_QUOTE_WORDS = 6;
 
 export const DEFAULT_BLUEPRINT_COLUMNS: ComparisonColumn[] = [
   {
-    name: 'method_family',
-    type: 'enum',
-    setting: 'Architecture',
-    allowed: ['Training-free', 'Fine-tuned', 'Hybrid', 'Evaluation'],
+    name: 'research_objective',
+    type: 'text',
+    setting: 'Core Goal',
   },
   {
-    name: 'primary_metric',
-    type: 'numeric',
-    unit: 'percent',
-    setting: 'Primary Benchmark',
+    name: 'methodology',
+    type: 'text',
+    setting: 'Approach / Study Design',
+  },
+  {
+    name: 'key_finding',
+    type: 'text',
+    setting: 'Reported Result',
   },
   {
     name: 'key_limitation',
