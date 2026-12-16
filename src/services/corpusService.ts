@@ -179,8 +179,7 @@ export async function retrieveCorpusForTopic(
   k = 6,
   backendOverrides?: Partial<CorpusToolBackend>
 ): Promise<CorpusRetrievalBundle> {
-  const backend = backendOverrides ?? createOpenAlexBackend();
-  const session = createCorpusSession(backend, MAX_TOOL_CALLS_PER_QUERY);
+  const session = createCorpusSession(backendOverrides, MAX_TOOL_CALLS_PER_QUERY);
   const hits = await session.search(query, k);
 
   if (hits.length === 0) {
@@ -243,11 +242,11 @@ export async function retrieveCorpusForTopic(
 
   const validIds = new Set(papers.map((p) => p.paper_id));
 
-  // Collect structured in-corpus references from cached work metadata if supported
+  // Collect structured in-corpus references if the supplied backend provides get_references
   const structuredRefs: Record<string, string[]> = {};
-  if (backend.get_references) {
+  if (backendOverrides?.get_references) {
     for (const paper of papers) {
-      structuredRefs[paper.paper_id] = await backend.get_references(paper.paper_id);
+      structuredRefs[paper.paper_id] = await backendOverrides.get_references(paper.paper_id);
     }
   }
 
@@ -270,11 +269,8 @@ export async function readPaperSection(
   section: string,
   backendOverrides?: Partial<CorpusToolBackend>
 ): Promise<string> {
-  // TODO (Member 1): Connect to backend /tools proxy or OpenAlex fallback - DONE
-  const session = createCorpusSession(
-    backendOverrides ?? createOpenAlexBackend(),
-    1
-  );
+  // TODO (Member 1): Connect to backend /tools proxy or OpenAlex fallback
+  const session = createCorpusSession(backendOverrides, 1);
   return session.read(paper_id, section);
 }
 

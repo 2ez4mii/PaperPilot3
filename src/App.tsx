@@ -16,6 +16,7 @@ import {
   serializeCustomColumnsSpec,
 } from './utils/paperpilotUtils';
 import {
+  createOpenAlexBackend,
   readPaperSection,
   retrieveCorpusForTopic,
 } from './services/corpusService';
@@ -86,7 +87,7 @@ export default function App() {
     setSelectedPaperId(null);
 
     try {
-      const bundle = await retrieveCorpusForTopic(cleanTopic);
+      const bundle = await retrieveCorpusForTopic(cleanTopic, 6, createOpenAlexBackend());
       setSectionTexts(bundle.section_texts);
 
       const nextSession = await runGroundedSurveySynthesis({
@@ -151,7 +152,7 @@ export default function App() {
     const existing = sectionTexts[paperId]?.[section];
     if (existing !== undefined) return existing;
 
-    const text = await readPaperSection(paperId, section);
+    const text = await readPaperSection(paperId, section, createOpenAlexBackend());
     setSectionTexts((prev) => ({
       ...prev,
       [paperId]: {
@@ -185,28 +186,28 @@ export default function App() {
     count: number;
     icon: typeof Table2;
   }> = [
-    {
-      id: 'table',
-      label: 'Typed Comparison Table',
-      mobileLabel: 'Matrix',
-      count: effectiveSession.comparison_rows.length,
-      icon: Table2,
-    },
-    {
-      id: 'graph',
-      label: 'Citation Network Graph',
-      mobileLabel: 'Citations',
-      count: effectiveSession.citation_edges.length,
-      icon: GitBranch,
-    },
-    {
-      id: 'literature',
-      label: 'Literature & Sections',
-      mobileLabel: 'Papers',
-      count: effectiveSession.papers.length,
-      icon: BookOpen,
-    },
-  ];
+      {
+        id: 'table',
+        label: 'Typed Comparison Table',
+        mobileLabel: 'Matrix',
+        count: effectiveSession.comparison_rows.length,
+        icon: Table2,
+      },
+      {
+        id: 'graph',
+        label: 'Citation Network Graph',
+        mobileLabel: 'Citations',
+        count: effectiveSession.citation_edges.length,
+        icon: GitBranch,
+      },
+      {
+        id: 'literature',
+        label: 'Literature & Sections',
+        mobileLabel: 'Papers',
+        count: effectiveSession.papers.length,
+        icon: BookOpen,
+      },
+    ];
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col overflow-x-hidden">
@@ -305,21 +306,19 @@ export default function App() {
                   type="button"
                   aria-selected={isActive}
                   onClick={() => setActiveTab(tab.id)}
-                  className={`inline-flex items-center gap-1.5 px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-medium border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${
-                    isActive
-                      ? 'border-indigo-600 text-indigo-700'
-                      : 'border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300'
-                  }`}
+                  className={`inline-flex items-center gap-1.5 px-3 sm:px-4 py-2.5 text-xs sm:text-sm font-medium border-b-2 -mb-px transition-colors cursor-pointer whitespace-nowrap ${isActive
+                    ? 'border-indigo-600 text-indigo-700'
+                    : 'border-transparent text-slate-500 hover:text-slate-800 hover:border-slate-300'
+                    }`}
                 >
                   <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                   <span className="sm:hidden">{tab.mobileLabel}</span>
                   <span className="hidden sm:inline">{tab.label}</span>
                   <span
-                    className={`font-mono text-[11px] tabular-nums px-1.5 py-0.5 rounded ${
-                      isActive
-                        ? 'bg-indigo-50 text-indigo-700'
-                        : 'bg-slate-100 text-slate-500'
-                    }`}
+                    className={`font-mono text-[11px] tabular-nums px-1.5 py-0.5 rounded ${isActive
+                      ? 'bg-indigo-50 text-indigo-700'
+                      : 'bg-slate-100 text-slate-500'
+                      }`}
                   >
                     {tab.count}
                   </span>
