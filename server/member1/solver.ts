@@ -1,3 +1,15 @@
+/**
+ * Member 1: closed-corpus solvers for `find_papers` and `citation_links`.
+ *
+ * Connects to PaperPilot-Bench via `mountBenchRoutes(app, { member1: solveMember1Task })`:
+ * - Uses only the closed-corpus tools (`search`, `get_metadata`, `list_sections`, `read`)
+ *   via `createBenchToolsBackend(toolsUrl)` — zero external APIs (no OpenAlex).
+ * - Enforces the per-query tool-call budget (`maxToolCalls`, default 15).
+ * - Deduplicates search hits and hydrated metadata by `paper_id` and normalized title.
+ * - Verifies all `citation_links` edges strictly against known in-corpus paper IDs,
+ *   abstaining cleanly when no relevant papers or verified citation edges exist.
+ */
+
 import type { CitationEdge, CorpusSearchHit, PaperMetadata } from '../../src/types/paperpilot';
 import { extractInCorpusCitationEdges } from '../../src/utils/paperpilotUtils';
 import { createBenchToolsBackend } from '../member2/benchToolsBackend';
