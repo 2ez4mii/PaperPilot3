@@ -15,6 +15,7 @@ import {
   validateComparisonRow,
   validateQuoteGrounding,
 } from './src/utils/paperpilotUtils';
+import { numbersBacked } from './server/member2/grounding';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -102,6 +103,10 @@ function sanitizeClaims(
     if (!validateQuoteGrounding(quote, paper, bodyTexts)) {
       continue;
     }
+    // The bench scorer zeroes a claim whose numbers are not in its quote.
+    if (!numbersBacked(text, quote)) {
+      continue;
+    }
 
     verified.push({
       text,
@@ -151,9 +156,8 @@ function sanitizeComparisonRows(
       const ev = matched?.evidence?.trim() ?? '';
 
       cells[col.name] = val;
-      // Only keep evidence if it appears grounded in the body text (or fallback to verbatim check)
-      evidence[col.name] =
-        ev && validateQuoteGrounding(ev, paper, bodyTexts) ? ev : ev;
+      // Only keep evidence that is found verbatim in the paper's body text.
+      evidence[col.name] = ev && validateQuoteGrounding(ev, paper, bodyTexts) ? ev : '';
     }
 
     return validateComparisonRow(
