@@ -275,8 +275,13 @@ test('createCorpusSession enforces strict 15-call budget per query', async () =>
   );
 });
 
-test('retrieveCorpusForTopic returns empty bundle by default and hydrates synthetic backend within budget', async () => {
-  const emptyBundle = await retrieveCorpusForTopic('unmatched topic');
+test('retrieveCorpusForTopic handles empty closed-corpus backend, deduplicates papers, and stays within budget', async () => {
+  const emptyBackend: Partial<CorpusToolBackend> = {
+    async search() {
+      return [];
+    },
+  };
+  const emptyBundle = await retrieveCorpusForTopic('unmatched topic', 6, emptyBackend);
   assert.deepEqual(emptyBundle.papers, []);
   assert.deepEqual(emptyBundle.citation_edges, []);
 
@@ -287,16 +292,18 @@ test('retrieveCorpusForTopic returns empty bundle by default and hydrates synthe
       return [
         { paper_id: 'SYN-A', score: 0.95 },
         { paper_id: 'SYN-B', score: 0.88 },
+        { paper_id: 'SYN-B-DUP', score: 0.82 },
       ];
     },
     async get_metadata(id) {
       totalCalls += 1;
+      const canonicalId = id === 'SYN-B-DUP' ? 'SYN-B' : id;
       return {
         paper_id: id,
-        title: `Synthetic Paper ${id}`,
+        title: `Synthetic Paper ${canonicalId}`,
         authors: ['A. Author'],
-        year: id === 'SYN-A' ? 2024 : 2025,
-        abstract: `Abstract for ${id}.`,
+        year: canonicalId === 'SYN-A' ? 2024 : 2025,
+        abstract: `Abstract for ${canonicalId}.`,
         sections: ['Introduction', 'Results'],
       };
     },

@@ -16,6 +16,7 @@ import {
   validateQuoteGrounding,
 } from './src/utils/paperpilotUtils';
 import { numbersBacked } from './server/member2/grounding';
+import { mountBenchRoutes } from './server/member2/benchRoutes';
 
 // Edited here to import the solveMember1Task function from the member1 solver module
 import { mountBenchRoutes } from './server/member2/benchRoutes';
@@ -185,6 +186,15 @@ async function startServer() {
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, model: MODEL_NAME });
   });
+
+  // Mount PaperPilot-Bench GET /health and POST /solve routes on the same Express server
+  // Pass { member1 } here once Member 1's find_papers / citation_links solver is ready.
+  try {
+    mountBenchRoutes(app);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.warn(`[bench] Skipping PaperPilot-Bench routes: ${message}`);
+  }
 
   /**
    * Full PaperPilot-Bench grounded survey synthesis endpoint.

@@ -48,7 +48,7 @@ The website (dashboard, table, citation graph, chat) is what people see. The ben
 - [x] Pushed 12/15, merged 12/16 (PR #1): OpenAlex adapter, deduplication, relevance filter.
 - [ ] The default closed-corpus backend is still empty placeholders (`TODO (Member 1)`).
 - [ ] **Keep OpenAlex out of the benchmark path** (D2): `retrieveCorpusForTopic` now defaults to OpenAlex, whose `W...` IDs the scorer counts as hallucinated. `server/member2/benchToolsBackend.ts` is a ready closed-corpus backend for `corpusService` (optional).
-- [ ] Fix the team test broken by PR #1 (I8).
+- [x] Fix the team test broken by PR #1 (I8).
 - [ ] Solver for `find_papers`: search with several phrasings, check abstracts, return `ranked_ids` (at most 10). Return an empty list or abstain on trap topics.
 - [ ] Solver for `citation_links`: for each paper, read its References and match them against the other papers' titles. Return `edges`.
 - [ ] Optional: reuse `server/member2/toolsClient.ts`, which already talks to the benchmark tools.
@@ -96,7 +96,7 @@ No invented paper IDs (hallucination rate 0). Known weak spots: one table number
 
 - [x] Repo and scaffold created in AI Studio (React, Express, Gemini).
 - [x] Benchmark downloaded on their machine.
-- [ ] Add `GET /health` and `POST /solve`: call `mountBenchRoutes(app)` from `server/member2/benchRoutes.ts`, and pass `{ member1 }` once Member 1's solver exists.
+- [x] Add `GET /health` and `POST /solve`: called `mountBenchRoutes(app)` in `server.ts` (ready to pass `{ member1 }` once Member 1's solver exists).
 - [ ] Fix the `esbuild` version conflict in `package.json` (see I3).
 - [ ] Run the benchmark (dev, then test) and keep the `preds_*.jsonl` files.
 - [ ] Ask the benchmark team where to submit test predictions. The guide says "awaiting confirmation".
@@ -133,5 +133,5 @@ No invented paper IDs (hallucination rate 0). Known weak spots: one table number
 - **I5.** `npm install` created `package-lock.json`, which wasn't in the repo. Decide whether to commit it.
 - **I6.** The benchmark's channel for submitting test predictions is unconfirmed.
 - **I7.** Rule: tune on dev only. Do not open `gold/test_gold.jsonl`.
-- **I8.** Since PR #1, `src/utils/paperpilotUtils.test.ts` fails 1 of 8: "returns empty bundle by default" now calls OpenAlex over the network. Member 1's file; left for them.
+- **I8.** ~~Since PR #1, `src/utils/paperpilotUtils.test.ts` fails 1 of 8.~~ Resolved 12/16: test now uses an explicit offline empty backend and verifies title deduplication without hitting the network.
 - **I9.** No write access to `2ez4mii/PaperPilot3` yet. Waiting for the owner to add `leyla14-sha` as a collaborator.
