@@ -75,18 +75,17 @@ Columns (name | type | unit or allowed values | setting):
 ${input.columns.map(columnLine).join('\n')}
 ${sectionsBlock(input.sections)}
 ${budgetLine(budget)}
-Plan: in your first turn, read the section most likely to hold the main results (results,
-experiments, evaluation; tables often sit there) for every paper at once. Then read a method
-or approach section where you still need enum or text columns. A main results table is
-sometimes in an appendix section; read that if the results section lacks the number. Give
-your answer before the budget runs out.
+Plan:
+- If Papers are given: in your first turn, read the main results/experiments/evaluation section for every paper at once. If any cell is still missing after that, read the Method/Approach section (for enum/text columns), Abstract, or Appendix (where detailed tables often live) before deciding NOT_REPORTED.
+- If Papers are NOT given: run 2-3 short keyword searches covering the topic and key metric/method names, pick up to 6 genuinely relevant papers, check their section lists, and read their results/method sections. If no papers in the library match the topic, set abstain=true.
 
-Fill one row per paper. Use the exact setting given for each column: the same dataset,
-model, split and metric. If a paper reports several numbers, pick the one that matches the
-setting. Write numbers as plain numbers in the stated unit, with no "%" or "±". For enum
-columns, use one of the allowed values exactly. If a paper does not report a value for that
-setting, write NOT_REPORTED. For every cell other than NOT_REPORTED, give the exact sentence
-or table line from the paper that contains the value.`;
+Accuracy rules for every cell:
+1. Fill one row per paper. Match the EXACT setting given for each column: the exact dataset, model size/backbone, evaluation split, and metric.
+2. Watch out for dense PDF tables: distinguish the paper's OWN proposed method row from baseline rows (earlier methods compared in the same table). Verify both the row label and column header before reading a number.
+3. Write numeric values as plain numbers in the stated unit with no "%" or "±" (convert e.g. 0.854 -> 85.4 only if the unit is percent and the paper writes a proportion).
+4. For enum columns, output one of the allowed values verbatim.
+5. If a paper truly does not report a value for that exact setting (even in the abstract, results, or appendix), write NOT_REPORTED with an empty evidence string.
+6. For every non-NOT_REPORTED cell, provide a verbatim evidence sentence or table line (6+ words, copied from tool text, never the title/author list) that contains the value.`;
 }
 
 export function groundedClaimsPrompt(input: { question: string }, budget: number | null): string {

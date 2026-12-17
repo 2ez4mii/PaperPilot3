@@ -231,12 +231,33 @@ test('doesTextCitePaper guards short titles with author proximity check', () => 
   );
 });
 
-test('handleSolve routes find_papers and citation_links to solveMember1Task', async () => {
-  const { fetchImpl } = makeFakeToolsFetch(FIXTURE_CORPUS);
-  const dummyModel: AgentModel = {
-    name: 'fake',
+test('handleSolve routes find_papers with model for Gemini query expansion, reranking, and ID verification', async () => {
+  const { fetchImpl, calls } = makeFakeToolsFetch(FIXTURE_CORPUS);
+  let turnIdx = 0;
+  const fakeModel: AgentModel = {
+    name: 'fake-gemini',
     async generate() {
-      throw new Error('Model should not be called for Member 1 tasks');
+      turnIdx += 1;
+      if (turnIdx === 1) {
+        return {
+          content: { role: 'model', parts: [] },
+          functionCalls: [],
+          text: JSON.stringify({ queries: ['adversarial suffix jailbreak', 'AdvBench aligned models'] }),
+          inputTokens: 40,
+          outputTokens: 20,
+        };
+      }
+      return {
+        content: { role: 'model', parts: [] },
+        functionCalls: [],
+        text: JSON.stringify({
+          abstain: false,
+          reason: 'Paper 2307.15043 directly studies universal adversarial attacks on AdvBench.',
+          ranked_ids: ['2307.15043', '9999.99999'], // hallucinated ID must be stripped!
+        }),
+        inputTokens: 120,
+        outputTokens: 30,
+      };
     },
   };
 
@@ -250,7 +271,7 @@ test('handleSolve routes find_papers and citation_links to solveMember1Task', as
       tools_url: 'http://fake-tools',
     },
     {
-      model: dummyModel,
+      model: fakeModel,
       maxToolCalls: 15,
       member1: (task, toolsUrl, opts) => solveMember1Task(task, toolsUrl, { ...opts, fetchImpl }),
     },
@@ -258,4 +279,51 @@ test('handleSolve routes find_papers and citation_links to solveMember1Task', as
 
   assert.equal(res.abstain, false);
   assert.deepEqual(res.output.ranked_ids, ['2307.15043']);
+  assert.ok(calls.length <= 15);
+  assert.equal((res.trace.checks as Record<string, unknown>).dropped_unknown_ids, 1);
+  assert.equal((res.trace.checks as Record<string, unknown>).reranker, 'gemini');
+});
+
+test('find_papers with model abstains on subtle trap topics that share surface keywords', async () => {
+  const { fetchImpl } = makeFakeToolsFetch(FIXTURE_CORPUS);
+  let turnIdx = 0;
+  const fakeModel: AgentModel = {
+    name: 'fake-gemini',
+    async generate() {
+      turnIdx += 1;
+      if (turnIdx === 1) {
+        return {
+          content: { role: 'model', parts: [] },
+          functionCalls: [],
+          text: JSON.stringify({ queries: ['language models watermarks audio', 'retrieval speech synthesis'] }),
+          inputTokens: 30,
+          outputTokens: 15,
+        };
+      }
+      return {
+        content: { role: 'model', parts: [] },
+        functionCalls: [],
+        text: JSON.stringify({
+          abstain: true,
+          reason: 'Although candidate papers mention language models and retrieval, none study audio watermarking.',
+          ranked_ids: [],
+        }),
+        inputTokens: 100,
+        outputTokens: 25,
+      };
+    },
+  };
+
+  const res = await solveMember1Task(
+    {
+      id: 'fp-subtle-trap',
+      type: 'find_papers',
+      input: { query: 'retrieval-augmented language models for audio watermarking' },
+    },
+    'http://fake-tools',
+    { maxToolCalls: 15, model: fakeModel, fetchImpl },
+  );
+
+  assert.equal(res.abstain, true);
+  assert.match(String(res.output.reason), /audio watermarking/i);
 });

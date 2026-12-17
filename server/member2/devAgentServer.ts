@@ -38,7 +38,7 @@ export interface SolveRequestBody {
 export type Member1Solver = (
   task: BenchTask,
   toolsUrl: string,
-  opts: { maxToolCalls: number | null },
+  opts: { maxToolCalls: number | null; model?: AgentModel },
 ) => Promise<SolveResult>;
 
 export const MEMBER1_TASK_TYPES = ['find_papers', 'citation_links'] as const;
@@ -54,7 +54,7 @@ export async function handleSolve(
   }
   if (isMember2Task(task)) return solveMember2Task(task, body.tools_url, deps);
   if (deps.member1 && (MEMBER1_TASK_TYPES as readonly string[]).includes(task.type)) {
-    return deps.member1(task, body.tools_url, { maxToolCalls: deps.maxToolCalls });
+    return deps.member1(task, body.tools_url, { maxToolCalls: deps.maxToolCalls, model: deps.model });
   }
   return {
     abstain: true,

@@ -15,12 +15,15 @@
 
 import type { CitationEdge, PaperMetadata } from '../../src/types/paperpilot';
 import { extractInCorpusCitationEdges } from '../../src/utils/paperpilotUtils';
+import { parseJsonObject } from '../member2/agentLoop';
 import { normalizeForMatch } from '../member2/grounding';
+import type { AgentModel } from '../member2/model';
 import type { BenchTask, SolveResult } from '../member2/solvers';
 import { MEMBER1_TASK_TYPES } from '../member2/devAgentServer';
 
 export interface Member1SolverOptions {
   maxToolCalls: number | null;
+  model?: AgentModel;
   fetchImpl?: FetchLike;
 }
 
@@ -144,6 +147,187 @@ function buildSearchQueries(rawQuery: string): string[] {
   }
 
   return queries.slice(0, 3);
+}
+
+const QUERY_EXPANSION_SCHEMA = {
+  type: 'object',
+  properties: {
+    queries: {
+      type: 'array',
+      items: { type: 'string' },
+      description: '3 concise plain-keyword BM25 search queries (2-5 words each, no quotes or boolean operators).',
+    },
+  },
+  required: ['queries'],
+};
+
+const RERANK_SCHEMA = {
+  type: 'object',
+  properties: {
+    abstain: {
+      type: 'boolean',
+      description: 'true ONLY if none of the candidate papers genuinely address the requested topic or criteria.',
+    },
+    reason: {
+      type: 'string',
+      description: 'One concise sentence explaining why you abstained, or summarizing selection.',
+    },
+    ranked_ids: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Relevant paper_ids ordered from most central/directly relevant to least relevant.',
+    },
+  },
+  required: ['abstain', 'reason', 'ranked_ids'],
+};
+
+async function expandSearchQueriesWithModel(
+  rawQuery: string,
+  model: AgentModel,
+  maxTotalQueries: number,
+): Promise<{ queries: string[]; inputTokens: number; outputTokens: number }> {
+  const baseQueries = buildSearchQueries(rawQuery);
+  const seen = new Set<string>(baseQueries.map((q) => q.toLowerCase()));
+  const merged = [...baseQueries];
+
+  try {
+    const turn = await model.generate({
+      system:
+        'You generate crisp BM25 keyword search queries over a closed library of academic papers. Output JSON only.',
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: [
+                `Research topic / request: ${rawQuery}`,
+                'Generate 3 diverse plain-keyword search queries (2 to 5 words each) to maximize recall in a BM25 index.',
+                'Use canonical technical terms, synonyms, acronyms, or benchmark names. No quotes, no OR/AND operators, no punctuation.',
+              ].join('\n'),
+            },
+          ],
+        },
+      ],
+      jsonSchema: QUERY_EXPANSION_SCHEMA,
+    });
+
+    const parsed = parseJsonObject(turn.text);
+    const expanded = Array.isArray(parsed?.queries) ? (parsed!.queries as unknown[]) : [];
+    for (const item of expanded) {
+      const cleaned = str(item)
+        .replace(/["'()]/g, ' ')
+        .replace(/\b(AND|OR|NOT)\b/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (cleaned.length < 3) continue;
+      const key = cleaned.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(cleaned);
+    }
+
+    return {
+      queries: merged.slice(0, maxTotalQueries),
+      inputTokens: turn.inputTokens,
+      outputTokens: turn.outputTokens,
+    };
+  } catch {
+    return {
+      queries: merged.slice(0, maxTotalQueries),
+      inputTokens: 0,
+      outputTokens: 0,
+    };
+  }
+}
+
+interface CandidateRecord {
+  paper_id: string;
+  title: string;
+  year: number;
+  authors: string[];
+  abstract: string;
+  snippets: string[];
+  rrfScore: number;
+  maxRawScore: number;
+  hitCount: number;
+  queryCount: number;
+}
+
+async function rerankCandidatesWithModel(
+  rawQuery: string,
+  candidates: CandidateRecord[],
+  maxResults: number,
+  model: AgentModel,
+): Promise<{
+  ok: boolean;
+  abstain: boolean;
+  reason: string;
+  rankedIds: string[];
+  inputTokens: number;
+  outputTokens: number;
+}> {
+  const candidateBlocks = candidates.slice(0, 18).map((c, idx) => {
+    const bodyText = c.abstract
+      ? `Abstract: ${c.abstract.slice(0, 900)}`
+      : `Matching passages: ${c.snippets.slice(0, 2).join(' | ').slice(0, 700)}`;
+    return [
+      `[${idx + 1}] paper_id=${c.paper_id}${c.year ? ` (${c.year})` : ''}`,
+      `Title: ${c.title || '(unknown title)'}`,
+      bodyText,
+    ].join('\n');
+  });
+
+  try {
+    const turn = await model.generate({
+      system: [
+        'You are PaperPilot, a strict academic literature relevance judge and reranker over a closed library.',
+        'Evaluate candidate papers strictly from their provided titles, years, abstracts, and passages.',
+        'Never invent paper IDs. Only select IDs from the candidate list.',
+      ].join('\n'),
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: [
+                `RESEARCH TOPIC / FIND-PAPERS REQUEST:\n${rawQuery}`,
+                `Return at most ${maxResults} paper_ids in ranked_ids, ordered from MOST central and directly relevant to least relevant.`,
+                'STRICT RELEVANCE & TRAP RULES:',
+                '1. A paper is relevant ONLY if its title/abstract genuinely studies, proposes, evaluates, or directly addresses the requested topic, method, domain, and any stated constraints.',
+                '2. Exclude papers that merely share 1-2 superficial keywords in an unrelated problem or domain.',
+                '3. TRAP PROTECTION: If NONE of the candidate papers genuinely address the requested topic (for example, the topic asks about a domain, phenomenon, or method not covered by any candidate), set abstain=true, give a 1-sentence reason, and return ranked_ids=[].',
+                '4. If relevant papers exist, set abstain=false and include every genuinely relevant paper from the candidates (up to the limit) so recall and ranking precision are both high.',
+                `\nCANDIDATE PAPERS:\n\n${candidateBlocks.join('\n\n')}`,
+              ].join('\n'),
+            },
+          ],
+        },
+      ],
+      jsonSchema: RERANK_SCHEMA,
+    });
+
+    const parsed = parseJsonObject(turn.text);
+    if (!parsed) {
+      return { ok: false, abstain: false, reason: '', rankedIds: [], inputTokens: turn.inputTokens, outputTokens: turn.outputTokens };
+    }
+
+    const abstainFlag = parsed.abstain === true;
+    const reason = str(parsed.reason);
+    const rankedIds = Array.isArray(parsed.ranked_ids)
+      ? (parsed.ranked_ids as unknown[]).map(str).filter(Boolean)
+      : [];
+
+    return {
+      ok: true,
+      abstain: abstainFlag,
+      reason,
+      rankedIds,
+      inputTokens: turn.inputTokens,
+      outputTokens: turn.outputTokens,
+    };
+  } catch {
+    return { ok: false, abstain: false, reason: '', rankedIds: [], inputTokens: 0, outputTokens: 0 };
+  }
 }
 
 function extractTopicText(input: Record<string, unknown>): string {
@@ -495,33 +679,44 @@ export async function solveMember1Task(
       };
     }
 
-    const searchQueries = buildSearchQueries(query);
-    const candidates = new Map<
-      string,
-      {
-        paper_id: string;
-        title: string;
-        abstract: string;
-        snippets: string[];
-        rrfScore: number;
-        maxRawScore: number;
-        hitCount: number;
-      }
-    >();
+    const maxSearchQueries = Number.isFinite(maxCalls)
+      ? maxCalls >= 14
+        ? 4
+        : maxCalls >= 8
+          ? 3
+          : 2
+      : 4;
+
+    let llmInputTokens = 0;
+    let llmOutputTokens = 0;
+
+    let searchQueries: string[];
+    if (opts.model) {
+      const expanded = await expandSearchQueriesWithModel(query, opts.model, maxSearchQueries);
+      searchQueries = expanded.queries;
+      llmInputTokens += expanded.inputTokens;
+      llmOutputTokens += expanded.outputTokens;
+    } else {
+      searchQueries = buildSearchQueries(query).slice(0, maxSearchQueries);
+    }
+
+    const candidates = new Map<string, CandidateRecord>();
 
     for (const q of searchQueries) {
       if (!canCall()) break;
-      const hits = await callSearch(q, 12);
+      const hits = await callSearch(q, 15);
       const seenInQuery = new Set<string>();
       hits.forEach((hit, rankIdx) => {
         const existing = candidates.get(hit.paper_id);
-        const rrfBoost = seenInQuery.has(hit.paper_id) ? 0 : 1 / (20 + rankIdx + 1);
+        const isFirstInQuery = !seenInQuery.has(hit.paper_id);
+        const rrfBoost = isFirstInQuery ? 1 / (20 + rankIdx + 1) : 0;
         seenInQuery.add(hit.paper_id);
 
         if (existing) {
           existing.rrfScore += rrfBoost;
           existing.maxRawScore = Math.max(existing.maxRawScore, hit.score);
           existing.hitCount += 1;
+          if (isFirstInQuery) existing.queryCount += 1;
           if (!existing.title && hit.title) existing.title = hit.title;
           if (hit.snippet && !existing.snippets.includes(hit.snippet)) {
             existing.snippets.push(hit.snippet);
@@ -530,11 +725,14 @@ export async function solveMember1Task(
           candidates.set(hit.paper_id, {
             paper_id: hit.paper_id,
             title: hit.title,
+            year: 0,
+            authors: [],
             abstract: '',
             snippets: hit.snippet ? [hit.snippet] : [],
             rrfScore: rrfBoost,
             maxRawScore: hit.score,
             hitCount: 1,
+            queryCount: 1,
           });
         }
       });
@@ -544,28 +742,111 @@ export async function solveMember1Task(
       return {
         abstain: true,
         output: { reason: `No matching papers found in the closed corpus for "${query}".` },
-        trace: baseTrace(),
+        trace: {
+          ...baseTrace(),
+          input_tokens: llmInputTokens,
+          output_tokens: llmOutputTokens,
+        },
       };
     }
 
-    // Hydrate top candidates with get_metadata within remaining tool budget so we can inspect abstracts
-    const preRanked = [...candidates.values()].sort(
-      (a, b) => b.rrfScore - a.rrfScore || b.maxRawScore - a.maxRawScore,
-    );
-    const hydrateCount = Math.min(preRanked.length, maxResults, budgetLeft());
-    for (const cand of preRanked.slice(0, hydrateCount)) {
+    // Pre-rank candidates across multi-query RRF + multi-query consensus + lexical relevance
+    const queryTerms = uniqueContentTerms(query);
+    const queryBigrams = extractBigrams(tokenizeContent(query));
+
+    const preRanked = [...candidates.values()].sort((a, b) => {
+      const aLex = scorePaperRelevance(queryTerms, queryBigrams, a).lexicalScore;
+      const bLex = scorePaperRelevance(queryTerms, queryBigrams, b).lexicalScore;
+      const aTotal = a.rrfScore * 16 + a.queryCount * 0.35 + aLex * 0.5;
+      const bTotal = b.rrfScore * 16 + b.queryCount * 0.35 + bLex * 0.5;
+      return bTotal - aTotal || b.maxRawScore - a.maxRawScore;
+    });
+
+    // Hydrate top candidates with get_metadata within remaining tool budget so abstracts are inspected
+    const maxToHydrate = Math.min(preRanked.length, Math.max(maxResults, 11), budgetLeft());
+    for (const cand of preRanked.slice(0, maxToHydrate)) {
       if (!canCall()) break;
       const meta = await callGetMetadata(cand.paper_id);
       if (meta) {
         if (meta.title) cand.title = meta.title;
         if (meta.abstract) cand.abstract = meta.abstract;
+        if (meta.year) cand.year = meta.year;
+        if (meta.authors.length) cand.authors = meta.authors;
       }
     }
 
-    // Score relevance and detect off-topic trap queries
-    const queryTerms = uniqueContentTerms(query);
-    const queryBigrams = extractBigrams(tokenizeContent(query));
+    // If Gemini model is available, semantically judge & rerank hydrated candidates (with strict ID verification)
+    if (opts.model) {
+      const rerank = await rerankCandidatesWithModel(query, preRanked, maxResults, opts.model);
+      llmInputTokens += rerank.inputTokens;
+      llmOutputTokens += rerank.outputTokens;
 
+      if (rerank.ok) {
+        const seenIds = new Set<string>();
+        const seenTitles = new Set<string>();
+        const verifiedIds: string[] = [];
+        let droppedUnknown = 0;
+
+        for (const id of rerank.rankedIds) {
+          if (!knownIds.has(id)) {
+            droppedUnknown += 1;
+            continue;
+          }
+          if (seenIds.has(id)) continue;
+          const cand = candidates.get(id);
+          const normTitle = cand?.title ? normalizeForMatch(cand.title) : '';
+          if (normTitle && seenTitles.has(normTitle)) continue;
+          seenIds.add(id);
+          if (normTitle) seenTitles.add(normTitle);
+          verifiedIds.push(id);
+          if (verifiedIds.length >= maxResults) break;
+        }
+
+        if (rerank.abstain || verifiedIds.length === 0) {
+          return {
+            abstain: true,
+            output: {
+              reason:
+                rerank.reason ||
+                `None of the retrieved corpus papers genuinely address "${query}". Abstaining to avoid off-topic recommendations.`,
+            },
+            trace: {
+              ...baseTrace(),
+              model: opts.model.name,
+              input_tokens: llmInputTokens,
+              output_tokens: llmOutputTokens,
+              checks: {
+                queries_run: searchQueries.length,
+                candidates_considered: candidates.size,
+                relevant_kept: 0,
+                dropped_unknown_ids: droppedUnknown,
+                reranker: 'gemini',
+              },
+            },
+          };
+        }
+
+        return {
+          abstain: false,
+          output: { ranked_ids: verifiedIds },
+          trace: {
+            ...baseTrace(),
+            model: opts.model.name,
+            input_tokens: llmInputTokens,
+            output_tokens: llmOutputTokens,
+            checks: {
+              queries_run: searchQueries.length,
+              candidates_considered: candidates.size,
+              relevant_kept: verifiedIds.length,
+              dropped_unknown_ids: droppedUnknown,
+              reranker: 'gemini',
+            },
+          },
+        };
+      }
+    }
+
+    // Deterministic lexical fallback (used when no model is supplied or if model output is unparseable)
     const scored = preRanked.map((cand) => {
       const rel = scorePaperRelevance(queryTerms, queryBigrams, cand);
       const combinedScore = rel.lexicalScore + cand.rrfScore * 12 + Math.min(cand.hitCount, 4) * 0.1;
@@ -574,7 +855,6 @@ export async function solveMember1Task(
 
     scored.sort((a, b) => b.combinedScore - a.combinedScore);
 
-    // Trap detection: require genuine lexical grounding in title/abstract/snippets
     const minTermsRequired = queryTerms.length >= 3 ? 2 : queryTerms.length >= 1 ? 1 : 0;
     const relevant = scored.filter(({ rel }) => {
       if (queryTerms.length === 0) return true;
@@ -596,12 +876,12 @@ export async function solveMember1Task(
             queries_run: searchQueries.length,
             candidates_considered: candidates.size,
             relevant_kept: 0,
+            reranker: 'lexical',
           },
         },
       };
     }
 
-    // Deduplicate by normalized title while preserving rank order
     const seenTitles = new Set<string>();
     const ranked_ids: string[] = [];
     for (const { cand } of relevant) {
@@ -621,6 +901,7 @@ export async function solveMember1Task(
           queries_run: searchQueries.length,
           candidates_considered: candidates.size,
           relevant_kept: ranked_ids.length,
+          reranker: 'lexical',
         },
       },
     };
