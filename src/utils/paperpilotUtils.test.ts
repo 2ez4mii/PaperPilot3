@@ -332,3 +332,59 @@ test('retrieveCorpusForTopic handles empty closed-corpus backend, deduplicates p
   assert.deepEqual(bundle.ranked_ids, ['SYN-A', 'SYN-B']);
   assert.deepEqual(bundle.citation_edges, [['SYN-B', 'SYN-A']]);
 });
+
+test('filterSubstantiveOpenAlexWorks prioritizes modern authored articles with full abstracts over short stubs', async () => {
+  const { filterSubstantiveOpenAlexWorks } = await import('../services/corpusService');
+  const makeInverted = (text: string): Record<string, number[]> => {
+    const map: Record<string, number[]> = {};
+    text.split(/\s+/).forEach((w, idx) => {
+      map[w] = map[w] ? [...map[w], idx] : [idx];
+    });
+    return map;
+  };
+  const longAbstract =
+    'This randomized controlled trial examined how consistent bedtime schedules and reduced evening blue-light exposure affect sleep onset latency and restorative slow-wave sleep among 180 adult participants over eight weeks of actigraphy monitoring, finding a statistically significant 24-minute reduction in sleep latency and improved daytime alertness across all age groups.';
+
+  const works = [
+    {
+      id: 'https://openalex.org/W1871',
+      title: 'How to Sleep Well.',
+      publication_year: 1871,
+      authorships: [],
+      abstract_inverted_index: makeInverted('A short nineteenth century note on sleep.'),
+    },
+    {
+      id: 'https://openalex.org/W2021A',
+      title: 'Sleep Consistency Study A',
+      publication_year: 2021,
+      authorships: [{ author: { display_name: 'Charli Sargent' } }],
+      abstract_inverted_index: makeInverted(longAbstract),
+    },
+    {
+      id: 'https://openalex.org/W2022B',
+      title: 'Sleep Consistency Study B',
+      publication_year: 2022,
+      authorships: [{ author: { display_name: 'Matthew Walker' } }],
+      abstract_inverted_index: makeInverted(longAbstract),
+    },
+    {
+      id: 'https://openalex.org/W2023C',
+      title: 'Sleep Consistency Study C',
+      publication_year: 2023,
+      authorships: [{ author: { display_name: 'Rebecca Robbins' } }],
+      abstract_inverted_index: makeInverted(longAbstract),
+    },
+  ];
+
+  const filtered = filterSubstantiveOpenAlexWorks(works, 45);
+  assert.equal(filtered.length, 3);
+  assert.ok(filtered.every((item) => item.work.id !== 'https://openalex.org/W1871'));
+  assert.equal(DEFAULT_BLUEPRINT_COLUMNS[3]?.name, 'key_takeaway');
+
+  const { stripJatsXml } = await import('../services/corpusService');
+  const cleaned = stripJatsXml(
+    '<jats:title>Abstract</jats:title><jats:p>Sleep &amp; recovery improved by 24&nbsp;minutes.</jats:p>'
+  );
+  assert.equal(cleaned, 'Sleep & recovery improved by 24 minutes.');
+});
+

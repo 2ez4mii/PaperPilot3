@@ -18,6 +18,14 @@ import {
 import { numbersBacked } from './server/member2/grounding';
 import { mountBenchRoutes } from './server/member2/benchRoutes';
 import { solveMember1Task } from './server/member1/solver';
+import {
+  filterSubstantiveOpenAlexWorks,
+  filterSubstantivePapers,
+  normalizeOpenAlexId,
+  stripJatsXml,
+  type NormalizedAcademicPaper,
+  type OpenAlexRawWork,
+} from './src/services/corpusService';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -201,6 +209,151 @@ async function startServer() {
     res.json({ ok: true, model: MODEL_NAME });
   });
 
+  /**
+   * Web-app academic literature search proxy (strictly separate from benchmark /solve).
+   * Queries OpenAlex for modern peer-reviewed articles with full abstracts and
+   * automatically falls back to Crossref when OpenAlex is rate-limited (429) or sparse.
+   */
+  app.get('/api/corpus/search', async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const k = Math.min(Math.max(Number(req.query.k) || 8, 1), 15);
+    if (!query) {
+      res.json({ source: 'none', papers: [] });
+      return;
+    }
+
+    const mailto = 'paperpilot@example.com';
+    const openAlexKey = process.env.OPENALEX_API_KEY?.trim();
+    const perPage = Math.min(Math.max(k * 3, 18), 25);
+
+    async function searchOpenAlex(filter: string): Promise<{ ok: boolean; status: number; works: OpenAlexRawWork[] }> {
+      const keyParam = openAlexKey ? `&api_key=${encodeURIComponent(openAlexKey)}` : '';
+      const url =
+        `https://api.openalex.org/works?search=${encodeURIComponent(query)}` +
+        `&filter=${encodeURIComponent(filter)}` +
+        `&per-page=${perPage}&mailto=${encodeURIComponent(mailto)}${keyParam}`;
+      const r = await fetch(url);
+      if (!r.ok) return { ok: false, status: r.status, works: [] };
+      const data = (await r.json()) as { results?: OpenAlexRawWork[] };
+      return { ok: true, status: r.status, works: Array.isArray(data.results) ? data.results : [] };
+    }
+
+    async function searchCrossref(filter: string): Promise<NormalizedAcademicPaper[]> {
+      const url =
+        `https://api.crossref.org/works?query=${encodeURIComponent(query)}` +
+        `&filter=${encodeURIComponent(filter)}` +
+        `&rows=${perPage}&select=DOI,title,author,published,abstract,reference&mailto=${encodeURIComponent(mailto)}`;
+      const r = await fetch(url, {
+        headers: { 'User-Agent': `PaperPilot/1.0 (mailto:${mailto})` },
+      });
+      if (!r.ok) return [];
+      const data = (await r.json()) as {
+        message?: {
+          items?: Array<{
+            DOI?: string;
+            title?: string[];
+            author?: Array<{ given?: string; family?: string; name?: string }>;
+            published?: { 'date-parts'?: number[][] };
+            abstract?: string;
+            reference?: Array<{ DOI?: string }>;
+            score?: number;
+          }>;
+        };
+      };
+      const items = data.message?.items ?? [];
+      return items
+        .map((item, idx): NormalizedAcademicPaper | null => {
+          const doi = typeof item.DOI === 'string' ? item.DOI.trim() : '';
+          const title = Array.isArray(item.title) && item.title[0] ? String(item.title[0]).trim() : '';
+          const abstract = stripJatsXml(item.abstract);
+          if (!doi || !title || !abstract) return null;
+          const authors = Array.isArray(item.author)
+            ? item.author
+                .map((a) => (a.name ? a.name.trim() : [a.given, a.family].filter(Boolean).join(' ').trim()))
+                .filter(Boolean)
+            : [];
+          const year = item.published?.['date-parts']?.[0]?.[0] ?? 0;
+          const references = Array.isArray(item.reference)
+            ? item.reference
+                .map((ref) => (typeof ref?.DOI === 'string' ? ref.DOI.trim() : ''))
+                .filter(Boolean)
+            : [];
+          return {
+            paper_id: doi,
+            title,
+            authors,
+            year: typeof year === 'number' ? year : 0,
+            abstract,
+            references,
+            score: typeof item.score === 'number' ? item.score : 1 / (idx + 1),
+          };
+        })
+        .filter((p): p is NormalizedAcademicPaper => p !== null);
+    }
+
+    try {
+      // 1. Try OpenAlex first (modern peer-reviewed articles with real abstracts)
+      let papers: NormalizedAcademicPaper[] = [];
+      let source = 'openalex';
+
+      const primaryOa = await searchOpenAlex('has_abstract:true,type:article,publication_year:>1999');
+      if (primaryOa.ok) {
+        let works = primaryOa.works;
+        let filtered = filterSubstantiveOpenAlexWorks(works, 45);
+        if (filtered.length < Math.min(k, 3)) {
+          const fallbackOa = await searchOpenAlex('has_abstract:true');
+          if (fallbackOa.ok) {
+            const seen = new Set(works.map((w) => normalizeOpenAlexId(w.id || '')));
+            for (const w of fallbackOa.works) {
+              const cid = normalizeOpenAlexId(w.id || '');
+              if (cid && !seen.has(cid)) {
+                seen.add(cid);
+                works.push(w);
+              }
+            }
+            filtered = filterSubstantiveOpenAlexWorks(works, 45);
+          }
+        }
+        papers = filtered.map(({ work, abstractText }, idx) => ({
+          paper_id: normalizeOpenAlexId(work.id || `unknown_${idx}`),
+          title: work.title || 'Untitled Paper',
+          authors: Array.isArray(work.authorships)
+            ? work.authorships
+                .map((a) => a?.author?.display_name)
+                .filter((n): n is string => Boolean(n))
+            : [],
+          year: typeof work.publication_year === 'number' ? work.publication_year : 0,
+          abstract: abstractText,
+          references: Array.isArray(work.referenced_works)
+            ? work.referenced_works.map((r) => normalizeOpenAlexId(r)).filter(Boolean)
+            : [],
+          score: typeof work.relevance_score === 'number' ? work.relevance_score : 1 / (idx + 1),
+        }));
+      }
+
+      // 2. Seamless Crossref fallback if OpenAlex was rate-limited (429) or yielded too few substantive articles
+      if (papers.length < Math.min(k, 3)) {
+        source = 'crossref';
+        const crPrimary = await searchCrossref(
+          'has-abstract:true,from-pub-date:2000-01-01,type:journal-article'
+        );
+        let crFiltered = filterSubstantivePapers(crPrimary, 45);
+        if (crFiltered.length < Math.min(k, 3)) {
+          const crAny = await searchCrossref('has-abstract:true');
+          crFiltered = filterSubstantivePapers([...crPrimary, ...crAny], 45);
+        }
+        if (crFiltered.length > papers.length) {
+          papers = crFiltered;
+        }
+      }
+
+      res.json({ source, papers: papers.slice(0, k * 2) });
+    } catch (err) {
+      console.error('Error in /api/corpus/search:', err);
+      res.json({ source: 'error', papers: [] });
+    }
+  });
+
   // Mount PaperPilot-Bench GET /health and POST /solve routes with Member 1 & Member 2 solvers
   try {
     mountBenchRoutes(app, { member1: solveMember1Task });
@@ -274,7 +427,7 @@ async function startServer() {
             'You are PaperPilot, a strictly grounded academic research synthesis engine.',
             'MANDATORY GROUNDING RULES:',
             '1. ABSTENTION / TRAP PROTECTION: If the retrieved papers contain NO relevant evidence addressing the research topic/question, set abstained=true, provide a clear abstain_reason, and return empty comparison_rows, empty answer, empty claims, and empty followup_questions. NEVER fabricate paper IDs, metrics, or citations.',
-            `2. TYPED COMPARISON MATRIX: For every retrieved paper and every requested column, extract the exact reported value matching the column type, unit, and setting. If a value is absent or reported under a different setting, set value="${NOT_REPORTED}" and evidence="". Whenever a value is reported, include a verbatim evidence sentence copied word-for-word from the paper body text (never from TITLE or AUTHORS).`,
+            `2. TYPED COMPARISON MATRIX: For every retrieved paper and every requested column, extract the exact reported value matching the column type, unit, and setting. For text columns (such as research_objective, methodology, key_finding, or key_takeaway), write a clear, concise 1-sentence summary strictly grounded in the abstract or body text—only use "${NOT_REPORTED}" if the paper genuinely provides no relevant information for that column. Whenever a value is reported, include a verbatim evidence sentence (at least 6 words) copied word-for-word from the paper body or abstract (never from TITLE or AUTHORS).`,
             '3. GROUNDED CLAIMS: Every claim in claims[] must cite an exact paper_id from the retrieved corpus and include a verbatim quote of AT LEAST 6 WORDS copied word-for-word from BODY_SECTIONS or BODY_ABSTRACT (NEVER quote TITLE or AUTHORS). Every number in the claim must match the quote.',
             '4. OPEN RESEARCH GAPS (followup_questions): Propose 3 to 5 single-part, non-compound research questions directly tied to explicit limitations, NOT_REPORTED cells, or methodological gaps in the retrieved papers. Each question must ask ONE thing only (no "and how/what", no multiple question marks).',
           ].join('\n'),

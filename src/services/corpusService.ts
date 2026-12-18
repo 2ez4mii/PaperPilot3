@@ -356,7 +356,7 @@ function scoreAndFilterRelevance(
 /**
  * OpenAlex Backend Adapter
  */
-function reconstructAbstract(invertedIndex?: Record<string, number[]> | null): string {
+export function reconstructAbstract(invertedIndex?: Record<string, number[]> | null): string {
   if (!invertedIndex) return '';
   const words: Array<[number, string]> = [];
   for (const [word, positions] of Object.entries(invertedIndex)) {
@@ -368,46 +368,215 @@ function reconstructAbstract(invertedIndex?: Record<string, number[]> | null): s
   return words.map(([, w]) => w).join(' ');
 }
 
-function normalizeOpenAlexId(rawId: string): string {
+export function stripJatsXml(raw?: string | null): string {
+  if (!raw || typeof raw !== 'string') return '';
+  return raw
+    .replace(/<jats:title>\s*abstract\s*<\/jats:title>/gi, ' ')
+    .replace(/<\/(?:jats:title|jats:p|jats:sec|p|div|h[1-6])>/gi, ' ')
+    .replace(/<br\s*\/?>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_m, num) => String.fromCodePoint(parseInt(num, 10)))
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function normalizeOpenAlexId(rawId: string): string {
   return rawId.replace(/^https?:\/\/openalex\.org\//i, '').trim();
 }
 
+export interface OpenAlexRawWork {
+  id?: string;
+  title?: string;
+  type?: string;
+  publication_year?: number;
+  relevance_score?: number;
+  cited_by_count?: number;
+  authorships?: Array<{ author?: { display_name?: string } }>;
+  abstract_inverted_index?: Record<string, number[]> | null;
+  referenced_works?: string[];
+}
+
+export interface NormalizedAcademicPaper {
+  paper_id: string;
+  title: string;
+  authors: string[];
+  year: number;
+  abstract: string;
+  references: string[];
+  score: number;
+}
+
+function countWords(text: string): number {
+  return text.trim().split(/\s+/).filter(Boolean).length;
+}
+
+/**
+ * Filters raw OpenAlex works so substantive research articles with real abstracts
+ * are prioritized over short publisher blurbs, books, or authorless historical stubs.
+ */
+export function filterSubstantiveOpenAlexWorks(
+  works: OpenAlexRawWork[],
+  minAbstractWords = 45
+): Array<{ work: OpenAlexRawWork; abstractText: string; wordCount: number }> {
+  const enriched = works.map((work) => {
+    const abstractText = reconstructAbstract(work.abstract_inverted_index);
+    return {
+      work,
+      abstractText,
+      wordCount: countWords(abstractText),
+      hasAuthors: Array.isArray(work.authorships) && work.authorships.length > 0,
+    };
+  });
+
+  // Tier 1: substantive abstract (>= minAbstractWords) AND known authors
+  const strong = enriched.filter((item) => item.wordCount >= minAbstractWords && item.hasAuthors);
+  if (strong.length >= 3) {
+    return strong;
+  }
+
+  // Tier 2: substantive abstract regardless of author metadata
+  const medium = enriched.filter((item) => item.wordCount >= minAbstractWords);
+  if (medium.length >= 2) {
+    return medium;
+  }
+
+  // Tier 3: relax to >= 20 words so niche queries still return usable records
+  const relaxed = enriched.filter((item) => item.wordCount >= 20);
+  if (relaxed.length > 0) {
+    return relaxed;
+  }
+
+  return enriched.filter((item) => item.wordCount > 0);
+}
+
+/**
+ * Filters normalized academic papers (from OpenAlex or Crossref) for substantive abstracts.
+ */
+export function filterSubstantivePapers(
+  papers: NormalizedAcademicPaper[],
+  minAbstractWords = 45
+): NormalizedAcademicPaper[] {
+  const withCounts = papers.map((p) => ({
+    paper: p,
+    words: countWords(p.abstract),
+    hasAuthors: p.authors.length > 0,
+  }));
+
+  const strong = withCounts.filter((x) => x.words >= minAbstractWords && x.hasAuthors);
+  if (strong.length >= 3) return strong.map((x) => x.paper);
+
+  const medium = withCounts.filter((x) => x.words >= minAbstractWords);
+  if (medium.length >= 2) return medium.map((x) => x.paper);
+
+  const relaxed = withCounts.filter((x) => x.words >= 20);
+  if (relaxed.length > 0) return relaxed.map((x) => x.paper);
+
+  return withCounts.filter((x) => x.words > 0).map((x) => x.paper);
+}
+
 export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): CorpusToolBackend {
-  const workCache = new Map<string, any>();
+  const paperCache = new Map<string, NormalizedAcademicPaper>();
 
-  async function fetchWork(paperId: string): Promise<any | null> {
+  async function fetchPaperById(paperId: string): Promise<NormalizedAcademicPaper | null> {
     const cleanId = normalizeOpenAlexId(paperId);
-    if (workCache.has(cleanId)) return workCache.get(cleanId);
+    if (paperCache.has(cleanId)) return paperCache.get(cleanId) ?? null;
 
-    const url = `https://api.openalex.org/works/${encodeURIComponent(cleanId)}?mailto=${encodeURIComponent(mailto)}`;
-    const res = await fetch(url);
-    if (!res.ok) return null;
+    // Fallback direct fetch for OpenAlex IDs if not already cached from search
+    if (/^W\d+$/i.test(cleanId)) {
+      const url = `https://api.openalex.org/works/${encodeURIComponent(cleanId)}?mailto=${encodeURIComponent(mailto)}`;
+      const res = await fetch(url);
+      if (!res.ok) return null;
+      const work = (await res.json()) as OpenAlexRawWork;
+      const normalized: NormalizedAcademicPaper = {
+        paper_id: normalizeOpenAlexId(work.id || cleanId),
+        title: work.title || 'Untitled Paper',
+        authors: Array.isArray(work.authorships)
+          ? work.authorships.map((a) => a?.author?.display_name).filter((n): n is string => Boolean(n))
+          : [],
+        year: typeof work.publication_year === 'number' ? work.publication_year : 0,
+        abstract: reconstructAbstract(work.abstract_inverted_index),
+        references: Array.isArray(work.referenced_works)
+          ? work.referenced_works.map((r) => normalizeOpenAlexId(r)).filter(Boolean)
+          : [],
+        score: typeof work.relevance_score === 'number' ? work.relevance_score : 0.5,
+      };
+      paperCache.set(normalized.paper_id, normalized);
+      return normalized;
+    }
 
-    const data = await res.json();
-    workCache.set(cleanId, data);
-    return data;
+    return null;
   }
 
   return {
     async search(query: string, k = 8): Promise<CorpusSearchHit[]> {
-      const url =
-        `https://api.openalex.org/works?search=${encodeURIComponent(query)}` +
-        `&filter=has_abstract:true` +
-        `&per-page=${Math.min(Math.max(k * 2, 5), 25)}&mailto=${encodeURIComponent(mailto)}`;
-      const res = await fetch(url);
-      if (!res.ok) return [];
+      let papers: NormalizedAcademicPaper[] = [];
 
-      const data = await res.json();
-      const results: any[] = Array.isArray(data.results) ? data.results : [];
+      // 1. Prefer server-side academic search proxy (OpenAlex -> Crossref fallback, zero 429 console noise)
+      if (typeof window !== 'undefined') {
+        try {
+          const proxyRes = await fetch(
+            `/api/corpus/search?q=${encodeURIComponent(query)}&k=${Math.max(k, 8)}`
+          );
+          if (proxyRes.ok) {
+            const payload = (await proxyRes.json()) as { papers?: NormalizedAcademicPaper[] };
+            if (Array.isArray(payload.papers)) {
+              papers = payload.papers;
+            }
+          }
+        } catch {
+          // Fall through to direct browser fetch if proxy is unavailable
+        }
+      }
 
-      const mapped: CorpusSearchHit[] = results.map((work, idx) => {
-        const abstractText = reconstructAbstract(work.abstract_inverted_index);
+      // 2. Direct fallback (e.g., standalone/non-browser environments)
+      if (papers.length === 0) {
+        const perPage = Math.min(Math.max(k * 3, 18), 25);
+        try {
+          const oaUrl =
+            `https://api.openalex.org/works?search=${encodeURIComponent(query)}` +
+            `&filter=${encodeURIComponent('has_abstract:true,type:article,publication_year:>1999')}` +
+            `&per-page=${perPage}&mailto=${encodeURIComponent(mailto)}`;
+          const res = await fetch(oaUrl);
+          if (res.ok) {
+            const data = await res.json();
+            const rawWorks: OpenAlexRawWork[] = Array.isArray(data.results) ? data.results : [];
+            const filtered = filterSubstantiveOpenAlexWorks(rawWorks, 45);
+            papers = filtered.map(({ work, abstractText }, idx) => ({
+              paper_id: normalizeOpenAlexId(work.id || `unknown_${idx}`),
+              title: work.title || 'Untitled Paper',
+              authors: Array.isArray(work.authorships)
+                ? work.authorships
+                    .map((a) => a?.author?.display_name)
+                    .filter((n): n is string => Boolean(n))
+                : [],
+              year: typeof work.publication_year === 'number' ? work.publication_year : 0,
+              abstract: abstractText,
+              references: Array.isArray(work.referenced_works)
+                ? work.referenced_works.map((r) => normalizeOpenAlexId(r)).filter(Boolean)
+                : [],
+              score: typeof work.relevance_score === 'number' ? work.relevance_score : 1 / (idx + 1),
+            }));
+          }
+        } catch {
+          // Ignore and fall back to Crossref below
+        }
+      }
+
+      const mapped: CorpusSearchHit[] = papers.map((paper, idx) => {
+        paperCache.set(paper.paper_id, paper);
         return {
-          paper_id: normalizeOpenAlexId(work.id || `unknown_${idx}`),
-          score: typeof work.relevance_score === 'number' ? work.relevance_score : 1 / (idx + 1),
-          snippet: work.title
-            ? `${work.title}${abstractText ? ` — ${abstractText.slice(0, 220)}` : ''}`
-            : abstractText.slice(0, 220) || undefined,
+          paper_id: paper.paper_id,
+          score: typeof paper.score === 'number' ? paper.score : 1 / (idx + 1),
+          snippet: paper.title
+            ? `${paper.title}${paper.abstract ? ` — ${paper.abstract.slice(0, 220)}` : ''}`
+            : paper.abstract.slice(0, 220) || undefined,
         };
       });
 
@@ -416,44 +585,38 @@ export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): Corpus
     },
 
     async get_metadata(paper_id: string): Promise<PaperMetadata | null> {
-      const work = await fetchWork(paper_id);
-      if (!work) return null;
-
-      const abstractText = reconstructAbstract(work.abstract_inverted_index);
+      const paper = await fetchPaperById(paper_id);
+      if (!paper) return null;
 
       return {
-        paper_id: normalizeOpenAlexId(work.id || paper_id),
-        title: work.title || 'Untitled Paper',
-        authors: Array.isArray(work.authorships)
-          ? work.authorships.map((a: any) => a?.author?.display_name).filter(Boolean)
-          : [],
-        year: typeof work.publication_year === 'number' ? work.publication_year : 0,
-        abstract: abstractText,
-        sections: abstractText ? ['abstract'] : [],
+        paper_id: paper.paper_id,
+        title: paper.title || 'Untitled Paper',
+        authors: paper.authors,
+        year: paper.year,
+        abstract: paper.abstract,
+        sections: paper.abstract ? ['abstract'] : [],
       };
     },
 
     async list_sections(paper_id: string): Promise<string[]> {
-      const work = await fetchWork(paper_id);
-      if (!work) return [];
-      return work.abstract_inverted_index ? ['abstract'] : [];
+      const paper = await fetchPaperById(paper_id);
+      if (!paper) return [];
+      return paper.abstract ? ['abstract'] : [];
     },
 
     async read(paper_id: string, section: string): Promise<string> {
-      const work = await fetchWork(paper_id);
-      if (!work) return '';
+      const paper = await fetchPaperById(paper_id);
+      if (!paper) return '';
       if (section.toLowerCase() === 'abstract') {
-        return reconstructAbstract(work.abstract_inverted_index);
+        return paper.abstract;
       }
       return '';
     },
 
     async get_references(paper_id: string): Promise<string[]> {
-      const work = await fetchWork(paper_id);
-      if (!work || !Array.isArray(work.referenced_works)) return [];
-      return work.referenced_works
-        .map((ref: unknown) => (typeof ref === 'string' ? normalizeOpenAlexId(ref) : ''))
-        .filter(Boolean);
+      const paper = await fetchPaperById(paper_id);
+      if (!paper) return [];
+      return paper.references;
     },
   };
 }

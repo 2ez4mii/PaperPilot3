@@ -27,9 +27,9 @@ export const DEFAULT_BLUEPRINT_COLUMNS: ComparisonColumn[] = [
     setting: 'Reported Result',
   },
   {
-    name: 'key_limitation',
+    name: 'key_takeaway',
     type: 'text',
-    setting: 'Reported Constraint',
+    setting: 'Conclusion / Practical Takeaway',
   },
 ];
 
