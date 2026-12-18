@@ -391,6 +391,22 @@ export function normalizeOpenAlexId(rawId: string): string {
   return rawId.replace(/^https?:\/\/openalex\.org\//i, '').trim();
 }
 
+const DEBATE_FILLER_RE =
+  /\b(should|must|ought|could|would|can|will|shall|be|been|being|is|are|was|were|do|does|did|abolish|abolished|ban|banned|outlaw|outlawed|legalize|legalized|implement|implemented|good|bad|better|worse|best|worst|pros|cons|why|whether|debate|opinion|think|believe)\b/gi;
+
+/**
+ * Strips normative/debate framing ("should be abolished", "is X good") so raw
+ * academic keyword engines match the core subject rather than filler words.
+ */
+export function stripDebateFraming(rawQuery: string): string {
+  const cleaned = rawQuery
+    .replace(/[?!."']/g, ' ')
+    .replace(DEBATE_FILLER_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return cleaned.length >= 3 ? cleaned : rawQuery.trim();
+}
+
 export interface OpenAlexRawWork {
   id?: string;
   title?: string;
@@ -517,17 +533,22 @@ export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): Corpus
   return {
     async search(query: string, k = 8): Promise<CorpusSearchHit[]> {
       let papers: NormalizedAcademicPaper[] = [];
+      let serverRanked = false;
 
-      // 1. Prefer server-side academic search proxy (OpenAlex -> Crossref fallback, zero 429 console noise)
+      // 1. Prefer server-side academic search proxy (Gemini query expansion + OpenAlex/Crossref + semantic rerank)
       if (typeof window !== 'undefined') {
         try {
           const proxyRes = await fetch(
             `/api/corpus/search?q=${encodeURIComponent(query)}&k=${Math.max(k, 8)}`
           );
           if (proxyRes.ok) {
-            const payload = (await proxyRes.json()) as { papers?: NormalizedAcademicPaper[] };
+            const payload = (await proxyRes.json()) as {
+              papers?: NormalizedAcademicPaper[];
+              reranked?: boolean;
+            };
             if (Array.isArray(payload.papers)) {
               papers = payload.papers;
+              serverRanked = Boolean(payload.reranked);
             }
           }
         } catch {
@@ -537,10 +558,11 @@ export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): Corpus
 
       // 2. Direct fallback (e.g., standalone/non-browser environments)
       if (papers.length === 0) {
+        const cleanedQuery = stripDebateFraming(query);
         const perPage = Math.min(Math.max(k * 3, 18), 25);
         try {
           const oaUrl =
-            `https://api.openalex.org/works?search=${encodeURIComponent(query)}` +
+            `https://api.openalex.org/works?search=${encodeURIComponent(cleanedQuery)}` +
             `&filter=${encodeURIComponent('has_abstract:true,type:article,publication_year:>1999')}` +
             `&per-page=${perPage}&mailto=${encodeURIComponent(mailto)}`;
           const res = await fetch(oaUrl);
@@ -565,7 +587,7 @@ export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): Corpus
             }));
           }
         } catch {
-          // Ignore and fall back to Crossref below
+          // Ignore and return empty if direct fetch also fails
         }
       }
 
@@ -573,7 +595,11 @@ export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): Corpus
         paperCache.set(paper.paper_id, paper);
         return {
           paper_id: paper.paper_id,
-          score: typeof paper.score === 'number' ? paper.score : 1 / (idx + 1),
+          score: serverRanked
+            ? Math.max(1, papers.length - idx)
+            : typeof paper.score === 'number'
+              ? paper.score
+              : 1 / (idx + 1),
           snippet: paper.title
             ? `${paper.title}${paper.abstract ? ` — ${paper.abstract.slice(0, 220)}` : ''}`
             : paper.abstract.slice(0, 220) || undefined,
@@ -581,7 +607,10 @@ export function createOpenAlexBackend(mailto = 'paperpilot@example.com'): Corpus
       });
 
       const deduped = deduplicateHits(mapped);
-      return scoreAndFilterRelevance(query, deduped).slice(0, k);
+      if (serverRanked) {
+        return deduped.slice(0, k);
+      }
+      return scoreAndFilterRelevance(stripDebateFraming(query), deduped).slice(0, k);
     },
 
     async get_metadata(paper_id: string): Promise<PaperMetadata | null> {

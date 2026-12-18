@@ -381,10 +381,12 @@ test('filterSubstantiveOpenAlexWorks prioritizes modern authored articles with f
   assert.ok(filtered.every((item) => item.work.id !== 'https://openalex.org/W1871'));
   assert.equal(DEFAULT_BLUEPRINT_COLUMNS[3]?.name, 'key_takeaway');
 
-  const { stripJatsXml } = await import('../services/corpusService');
+  const { stripJatsXml, stripDebateFraming } = await import('../services/corpusService');
   const cleaned = stripJatsXml(
     '<jats:title>Abstract</jats:title><jats:p>Sleep &amp; recovery improved by 24&nbsp;minutes.</jats:p>'
   );
   assert.equal(cleaned, 'Sleep & recovery improved by 24 minutes.');
+  assert.equal(stripDebateFraming('No-Korean zones should be abolished'), 'No-Korean zones');
+  assert.equal(stripDebateFraming('Why should homework be banned?'), 'homework');
 });
 

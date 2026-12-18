@@ -122,6 +122,7 @@ No invented paper IDs (hallucination rate 0). Known weak spots: one table number
 | D5 | 12/15 | No global installs on the Member 2 machine; packages go only in project folders or venvs | Member 2's preference | In effect |
 | D6 | 12/15 | No local Ollama on the Member 2 machine; run the judge in Docker or on a teammate's machine | Member 2's preference; the RTX 2060 (6 GB) is smaller than the 6.6 GB judge model | Open: who runs the judge? |
 | D7 | 12/15 | API keys go only in `.env`, never in `.env.example` or any committed file | `.env.example` is tracked by git; `.env` is ignored | In effect |
+| D8 | 12/18 | Keep `gemini-3.5-flash-lite` as default model after testing `gemini-4-hydrogen` | `gemini-4-hydrogen` was significantly slower per call (~3 min on a single synthesis call) and tighter on free-tier limits; `gemini-3.5-flash-lite` delivers 0.83–0.87 macro average with 0% hallucinations and reliable throughput | In effect |
 
 ## Open issues
 

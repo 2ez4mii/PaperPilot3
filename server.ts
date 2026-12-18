@@ -22,6 +22,7 @@ import {
   filterSubstantiveOpenAlexWorks,
   filterSubstantivePapers,
   normalizeOpenAlexId,
+  stripDebateFraming,
   stripJatsXml,
   type NormalizedAcademicPaper,
   type OpenAlexRawWork,
@@ -211,25 +212,143 @@ async function startServer() {
 
   /**
    * Web-app academic literature search proxy (strictly separate from benchmark /solve).
-   * Queries OpenAlex for modern peer-reviewed articles with full abstracts and
-   * automatically falls back to Crossref when OpenAlex is rate-limited (429) or sparse.
+   * Reformulates opinion/niche queries into scholarly search terms via Gemini,
+   * queries OpenAlex (with automatic Crossref fallback on 429/sparse results),
+   * filters for modern peer-reviewed articles with substantive abstracts, and
+   * semantically reranks candidates to drop off-topic keyword collisions.
    */
   app.get('/api/corpus/search', async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q.trim() : '';
     const k = Math.min(Math.max(Number(req.query.k) || 8, 1), 15);
     if (!query) {
-      res.json({ source: 'none', papers: [] });
+      res.json({ source: 'none', papers: [], reranked: false, expanded_queries: [] });
       return;
     }
 
     const mailto = 'paperpilot@example.com';
     const openAlexKey = process.env.OPENALEX_API_KEY?.trim();
-    const perPage = Math.min(Math.max(k * 3, 18), 25);
+    const perPage = Math.min(Math.max(k * 2, 12), 20);
+    const cleanedFallback = stripDebateFraming(query);
 
-    async function searchOpenAlex(filter: string): Promise<{ ok: boolean; status: number; works: OpenAlexRawWork[] }> {
+    async function expandWebAcademicQueries(rawQuery: string): Promise<string[]> {
+      const defaults = Array.from(
+        new Set([cleanedFallback, rawQuery].filter((q) => q.trim().length > 0))
+      );
+      if (!process.env.GEMINI_API_KEY) return defaults;
+
+      try {
+        const ai = createGeminiClient();
+        const resp = await generateWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: MODEL_NAME,
+              contents: `User research query: "${rawQuery}"`,
+              config: {
+                systemInstruction: [
+                  'Convert the user query into 3 concise English academic journal search queries (3 to 7 plain keywords each; no quotes, no boolean operators).',
+                  'Strip debate or normative framing (such as "should be abolished", "should be banned", "pros and cons", "is it good").',
+                  'Query 1: direct scholarly phrasing of the exact subject.',
+                  'Query 2: closely related academic construct, institutional equivalent, or regional policy term (for example, for "No-Korean zones", include exclusionary zones / customer entry refusal / nationality discrimination in hospitality or tourism, or related "no-kids zone" exclusionary space research in South Korea).',
+                  'Query 3: broader empirical/policy academic framing of the underlying phenomenon so peer-reviewed literature is found even for niche or regional topics.',
+                ].join('\n'),
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    queries: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                  },
+                  required: ['queries'],
+                },
+              },
+            }),
+          2
+        );
+        const parsed = JSON.parse((resp.text ?? '{}').trim()) as { queries?: string[] };
+        const clean = (parsed.queries ?? [])
+          .map((q) => (typeof q === 'string' ? q.replace(/["'`]/g, ' ').replace(/\s+/g, ' ').trim() : ''))
+          .filter((q) => q.length >= 3)
+          .slice(0, 3);
+        return clean.length > 0 ? clean : defaults;
+      } catch {
+        return defaults;
+      }
+    }
+
+    async function rerankWebAcademicPapers(
+      rawQuery: string,
+      candidates: NormalizedAcademicPaper[],
+      limit: number
+    ): Promise<{ papers: NormalizedAcademicPaper[]; reranked: boolean }> {
+      if (candidates.length === 0 || !process.env.GEMINI_API_KEY) {
+        return { papers: candidates.slice(0, limit), reranked: false };
+      }
+
+      const pool = candidates.slice(0, 20);
+      const byId = new Map(pool.map((p) => [p.paper_id, p]));
+      const digest = pool
+        .map(
+          (p, i) =>
+            `[${i + 1}] ID: ${p.paper_id}\nTitle (${p.year || 'n/a'}): ${p.title}\nAbstract: ${p.abstract.slice(0, 360)}`
+        )
+        .join('\n\n');
+
+      try {
+        const ai = createGeminiClient();
+        const resp = await generateWithRetry(
+          () =>
+            ai.models.generateContent({
+              model: MODEL_NAME,
+              contents: `User question/topic: "${rawQuery}"\n\nCandidate peer-reviewed papers:\n\n${digest}`,
+              config: {
+                systemInstruction: [
+                  'Select and rank the most relevant candidate papers (up to the requested limit) that help answer or illuminate the user question/topic.',
+                  'Include papers addressing the exact subject first, followed by papers studying closely related real-world phenomena, policies, or empirical mechanisms (for example, exclusionary zones, customer entry refusal, nationality/xenophobic discrimination in hospitality/tourism, or "no-kids zone" exclusion controversies when asked about "No-Korean zones").',
+                  'REJECT papers that only share superficial filler words (such as "monarchy should be abolished", "capital punishment", or unrelated industries) and have no substantive connection to the topic.',
+                  'Return ONLY exact IDs from the provided candidates. If zero candidates are substantively related, return an empty ranked_ids array.',
+                ].join('\n'),
+                responseMimeType: 'application/json',
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    ranked_ids: {
+                      type: Type.ARRAY,
+                      items: { type: Type.STRING },
+                    },
+                  },
+                  required: ['ranked_ids'],
+                },
+              },
+            }),
+          2
+        );
+        const parsed = JSON.parse((resp.text ?? '{}').trim()) as { ranked_ids?: string[] };
+        const seen = new Set<string>();
+        const ordered: NormalizedAcademicPaper[] = [];
+        for (const id of parsed.ranked_ids ?? []) {
+          const trimmed = typeof id === 'string' ? id.trim() : '';
+          const match = byId.get(trimmed);
+          if (match && !seen.has(match.paper_id)) {
+            seen.add(match.paper_id);
+            ordered.push(match);
+          }
+          if (ordered.length >= limit) break;
+        }
+        return { papers: ordered, reranked: true };
+      } catch {
+        return { papers: candidates.slice(0, limit), reranked: false };
+      }
+    }
+
+    async function searchOpenAlex(
+      q: string,
+      filter: string
+    ): Promise<{ ok: boolean; status: number; works: OpenAlexRawWork[] }> {
       const keyParam = openAlexKey ? `&api_key=${encodeURIComponent(openAlexKey)}` : '';
       const url =
-        `https://api.openalex.org/works?search=${encodeURIComponent(query)}` +
+        `https://api.openalex.org/works?search=${encodeURIComponent(q)}` +
         `&filter=${encodeURIComponent(filter)}` +
         `&per-page=${perPage}&mailto=${encodeURIComponent(mailto)}${keyParam}`;
       const r = await fetch(url);
@@ -238,9 +357,9 @@ async function startServer() {
       return { ok: true, status: r.status, works: Array.isArray(data.results) ? data.results : [] };
     }
 
-    async function searchCrossref(filter: string): Promise<NormalizedAcademicPaper[]> {
+    async function searchCrossref(q: string, filter: string): Promise<NormalizedAcademicPaper[]> {
       const url =
-        `https://api.crossref.org/works?query=${encodeURIComponent(query)}` +
+        `https://api.crossref.org/works?query=${encodeURIComponent(q)}` +
         `&filter=${encodeURIComponent(filter)}` +
         `&rows=${perPage}&select=DOI,title,author,published,abstract,reference&mailto=${encodeURIComponent(mailto)}`;
       const r = await fetch(url, {
@@ -291,66 +410,90 @@ async function startServer() {
         .filter((p): p is NormalizedAcademicPaper => p !== null);
     }
 
-    try {
-      // 1. Try OpenAlex first (modern peer-reviewed articles with real abstracts)
-      let papers: NormalizedAcademicPaper[] = [];
-      let source = 'openalex';
+    function dedupeNormalized(list: NormalizedAcademicPaper[]): NormalizedAcademicPaper[] {
+      const seenId = new Set<string>();
+      const seenTitle = new Set<string>();
+      const out: NormalizedAcademicPaper[] = [];
+      for (const p of list) {
+        const normT = p.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        if (seenId.has(p.paper_id) || (normT && seenTitle.has(normT))) continue;
+        seenId.add(p.paper_id);
+        if (normT) seenTitle.add(normT);
+        out.push(p);
+      }
+      return out;
+    }
 
-      const primaryOa = await searchOpenAlex('has_abstract:true,type:article,publication_year:>1999');
-      if (primaryOa.ok) {
-        let works = primaryOa.works;
-        let filtered = filterSubstantiveOpenAlexWorks(works, 45);
-        if (filtered.length < Math.min(k, 3)) {
-          const fallbackOa = await searchOpenAlex('has_abstract:true');
-          if (fallbackOa.ok) {
-            const seen = new Set(works.map((w) => normalizeOpenAlexId(w.id || '')));
-            for (const w of fallbackOa.works) {
-              const cid = normalizeOpenAlexId(w.id || '');
-              if (cid && !seen.has(cid)) {
-                seen.add(cid);
-                works.push(w);
-              }
-            }
-            filtered = filterSubstantiveOpenAlexWorks(works, 45);
+    try {
+      const expandedQueries = await expandWebAcademicQueries(query);
+      let openAlexRateLimited = false;
+      const collectedOa: NormalizedAcademicPaper[] = [];
+
+      // 1. Query OpenAlex across rewritten academic queries (bail cleanly on 429)
+      for (const q of expandedQueries) {
+        if (openAlexRateLimited) break;
+        const primaryOa = await searchOpenAlex(q, 'has_abstract:true,type:article,publication_year:>1999');
+        if (!primaryOa.ok) {
+          if (primaryOa.status === 429) openAlexRateLimited = true;
+          continue;
+        }
+        const filtered = filterSubstantiveOpenAlexWorks(primaryOa.works, 45);
+        for (const [idx, { work, abstractText }] of filtered.entries()) {
+          collectedOa.push({
+            paper_id: normalizeOpenAlexId(work.id || `unknown_${idx}`),
+            title: work.title || 'Untitled Paper',
+            authors: Array.isArray(work.authorships)
+              ? work.authorships
+                  .map((a) => a?.author?.display_name)
+                  .filter((n): n is string => Boolean(n))
+              : [],
+            year: typeof work.publication_year === 'number' ? work.publication_year : 0,
+            abstract: abstractText,
+            references: Array.isArray(work.referenced_works)
+              ? work.referenced_works.map((r) => normalizeOpenAlexId(r)).filter(Boolean)
+              : [],
+            score: typeof work.relevance_score === 'number' ? work.relevance_score : 1 / (idx + 1),
+          });
+        }
+      }
+
+      let source = 'openalex';
+      let pool = dedupeNormalized(collectedOa);
+
+      // 2. Seamless Crossref search if OpenAlex was rate-limited (429) or yielded too few substantive articles
+      if (pool.length < Math.min(k, 5)) {
+        source = pool.length > 0 ? 'openalex+crossref' : 'crossref';
+        const crBatches = await Promise.all(
+          expandedQueries.map((q) =>
+            searchCrossref(q, 'has-abstract:true,from-pub-date:2000-01-01,type:journal-article').then(
+              (batch) => filterSubstantivePapers(batch, 45)
+            )
+          )
+        );
+        // Interleave results across the 3 queries so all 3 angles get represented in the rerank pool
+        const interleaved: NormalizedAcademicPaper[] = [...pool];
+        const maxLen = Math.max(...crBatches.map((b) => b.length), 0);
+        for (let i = 0; i < maxLen; i += 1) {
+          for (const batch of crBatches) {
+            const item = batch[i];
+            if (item) interleaved.push(item);
           }
         }
-        papers = filtered.map(({ work, abstractText }, idx) => ({
-          paper_id: normalizeOpenAlexId(work.id || `unknown_${idx}`),
-          title: work.title || 'Untitled Paper',
-          authors: Array.isArray(work.authorships)
-            ? work.authorships
-                .map((a) => a?.author?.display_name)
-                .filter((n): n is string => Boolean(n))
-            : [],
-          year: typeof work.publication_year === 'number' ? work.publication_year : 0,
-          abstract: abstractText,
-          references: Array.isArray(work.referenced_works)
-            ? work.referenced_works.map((r) => normalizeOpenAlexId(r)).filter(Boolean)
-            : [],
-          score: typeof work.relevance_score === 'number' ? work.relevance_score : 1 / (idx + 1),
-        }));
+        pool = dedupeNormalized(interleaved);
       }
 
-      // 2. Seamless Crossref fallback if OpenAlex was rate-limited (429) or yielded too few substantive articles
-      if (papers.length < Math.min(k, 3)) {
-        source = 'crossref';
-        const crPrimary = await searchCrossref(
-          'has-abstract:true,from-pub-date:2000-01-01,type:journal-article'
-        );
-        let crFiltered = filterSubstantivePapers(crPrimary, 45);
-        if (crFiltered.length < Math.min(k, 3)) {
-          const crAny = await searchCrossref('has-abstract:true');
-          crFiltered = filterSubstantivePapers([...crPrimary, ...crAny], 45);
-        }
-        if (crFiltered.length > papers.length) {
-          papers = crFiltered;
-        }
-      }
+      // 3. Semantic reranking to keep genuinely relevant articles and drop keyword collisions
+      const { papers: finalPapers, reranked } = await rerankWebAcademicPapers(query, pool, k);
 
-      res.json({ source, papers: papers.slice(0, k * 2) });
+      res.json({
+        source,
+        reranked,
+        expanded_queries: expandedQueries,
+        papers: finalPapers,
+      });
     } catch (err) {
       console.error('Error in /api/corpus/search:', err);
-      res.json({ source: 'error', papers: [] });
+      res.json({ source: 'error', papers: [], reranked: false, expanded_queries: [] });
     }
   });
 
@@ -426,7 +569,7 @@ async function startServer() {
           systemInstruction: [
             'You are PaperPilot, a strictly grounded academic research synthesis engine.',
             'MANDATORY GROUNDING RULES:',
-            '1. ABSTENTION / TRAP PROTECTION: If the retrieved papers contain NO relevant evidence addressing the research topic/question, set abstained=true, provide a clear abstain_reason, and return empty comparison_rows, empty answer, empty claims, and empty followup_questions. NEVER fabricate paper IDs, metrics, or citations.',
+            '1. ABSTENTION / TRAP PROTECTION: If the retrieved papers are genuinely unrelated to the research topic/question and provide no useful context, set abstained=true, provide a clear abstain_reason, and return empty comparison_rows, empty answer, empty claims, and empty followup_questions. NEVER fabricate paper IDs, metrics, or citations. However, if the user asks a normative, policy, or highly specific regional question (e.g., whether a specific practice should be abolished) and the retrieved papers study closely related exclusionary, discriminatory, or policy phenomena, synthesize that grounded evidence objectively and clearly note how the retrieved studies relate to the broader or adjacent phenomenon rather than abstaining unnecessarily.',
             `2. TYPED COMPARISON MATRIX: For every retrieved paper and every requested column, extract the exact reported value matching the column type, unit, and setting. For text columns (such as research_objective, methodology, key_finding, or key_takeaway), write a clear, concise 1-sentence summary strictly grounded in the abstract or body text—only use "${NOT_REPORTED}" if the paper genuinely provides no relevant information for that column. Whenever a value is reported, include a verbatim evidence sentence (at least 6 words) copied word-for-word from the paper body or abstract (never from TITLE or AUTHORS).`,
             '3. GROUNDED CLAIMS: Every claim in claims[] must cite an exact paper_id from the retrieved corpus and include a verbatim quote of AT LEAST 6 WORDS copied word-for-word from BODY_SECTIONS or BODY_ABSTRACT (NEVER quote TITLE or AUTHORS). Every number in the claim must match the quote.',
             '4. OPEN RESEARCH GAPS (followup_questions): Propose 3 to 5 single-part, non-compound research questions directly tied to explicit limitations, NOT_REPORTED cells, or methodological gaps in the retrieved papers. Each question must ask ONE thing only (no "and how/what", no multiple question marks).',
